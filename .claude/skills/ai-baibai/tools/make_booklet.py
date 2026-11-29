@@ -97,6 +97,27 @@ def _sheet_names(xml):
     return re.findall(r'<sheet\b[^>]*\bname="([^"]*)"', xml)
 
 
+def visible_sheets(path, workdir):
+    """ブックの中で、隠されていないシートの名前（そのまま一致させるため [ ] などを逃がす）"""
+    src = path
+    if os.path.splitext(path)[1].lower() in (".xls", ".ods"):
+        exe = shutil.which("soffice") or shutil.which("libreoffice")
+        out = os.path.join(workdir, "xlsx")
+        os.makedirs(out, exist_ok=True)
+        subprocess.run([exe, "--headless", "--convert-to", "xlsx", "--outdir", out, path], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+        src = os.path.join(out, os.path.splitext(os.path.basename(path))[0] + ".xlsx")
+    with zipfile.ZipFile(src) as z:
+        xml = z.read("xl/workbook.xml").decode("utf-8")
+    names = []
+    for tag in re.findall(r"<sheet\b[^>]*/>", xml):
+        st = re.search(r'\bstate="([^"]*)"', tag)
+        if st and st.group(1) in ("hidden", "veryHidden"):
+            continue
+        names.append(re.sub(r"([\[\]*?])", r"[\1]", re.search(r'\bname="([^"]*)"', tag).group(1)))
+    return names
+
+
 def excel_sheets_to_pdf(path, patterns, workdir):
     """Excel のうち、patterns（例：["*査定書*"]）に合うシートだけを PDF にする。
     ほかのシート（社内用の注意点・隠しシートなど）は非表示にしてから変換する。元のファイルは変えない。"""
@@ -123,6 +144,19 @@ def excel_sheets_to_pdf(path, patterns, workdir):
         return tag.replace("<sheet ", '<sheet state="%s" ' % ("visible" if name in keep else "hidden"), 1)
 
     wbxml = re.sub(r"<sheet\b[^>]*/>", fix, wbxml)
+    # 印刷範囲（Print_Area）が決めてあるシートは、隠しても印刷されるため、隠すシートの印刷範囲を外す
+    hidden_idx = {str(i) for i, n in enumerate(names) if n not in keep}
+
+    def drop_print_area(m):
+        tag = m.group(0)
+        lid = re.search(r'\blocalSheetId="(\d+)"', tag)
+        if "_xlnm.Print_Area" in tag or "_xlnm.Print_Titles" in tag:
+            if lid and lid.group(1) in hidden_idx:
+                return ""
+        return tag
+
+    wbxml = re.sub(r"<definedName\b[^>]*>.*?</definedName>", drop_print_area, wbxml, flags=re.S)
+    wbxml = re.sub(r"<definedNames>\s*</definedNames>", "", wbxml)
     first = names.index(keep[0])
     wbxml = re.sub(r'activeTab="\d+"', f'activeTab="{first}"', wbxml)
     wbxml = re.sub(r'firstSheet="\d+"', f'firstSheet="{first}"', wbxml)
@@ -287,8 +321,10 @@ def build(spec_path, out_path):
         for p in others:
             ext = os.path.splitext(p)[1].lower()
             try:
-                if ext in (".xlsx", ".xlsm", ".xls", ".ods") and sec.get("sheets"):
-                    pdf = excel_sheets_to_pdf(p, sec["sheets"], work)
+                if ext in (".xlsx", ".xlsm", ".xls", ".ods"):
+                    # シートの指定がなくても、隠しシート（社内用のメモなど）は入れない
+                    pats = sec.get("sheets") or visible_sheets(p, work)
+                    pdf = excel_sheets_to_pdf(p, pats, work)
                     if pdf is None:
                         continue
                 else:

@@ -18,6 +18,7 @@
 import json
 import math
 import sys
+from decimal import Decimal, ROUND_HALF_UP
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -111,7 +112,7 @@ def build(d, out):
     r += 1
     unit = float(d["unit_man_per_tsubo"])
     adj = float(d.get("adjust", 1.0))
-    raw = tb * unit * adj
+    raw = float((Decimal(str(tb)) * Decimal(str(unit)) * Decimal(str(adj))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
     satei = man(raw, d.get("round_unit_man", 100))
     line = f"土地　{tb:,.2f} 坪 × {unit:g} 万円 × 調整 {adj:.2f} ＝ {raw:,.2f} 万円 ≒ {satei:,} 万円"
     c = ws.cell(row=r, column=2, value=line)
@@ -162,7 +163,7 @@ def build(d, out):
     # ------------------------------------------------------------ 計算用紙
     wc = wb.create_sheet("計算用紙")
     a4(wc, landscape=True)
-    widths = [4, 13, 22, 11, 9, 11, 10, 10, 9, 9, 9, 10, 30]
+    widths = [4, 13, 22, 11, 10, 11, 12, 8, 8, 8, 8, 12, 30]
     for i, w in enumerate(widths, 1):
         wc.column_dimensions[chr(64 + i)].width = w
     wc["B1"] = d.get("calc_title", "査定価格の算出（取引事例比較法）")
@@ -195,6 +196,8 @@ def build(d, out):
                 c.number_format = "0.00"
             if j in (5,):
                 c.number_format = "#,##0.00"
+            if j in (12,):
+                c.number_format = "0.0"
             if j in (6,):
                 c.number_format = "#,##0"
         wc.row_dimensions[r].height = 30
@@ -203,6 +206,7 @@ def build(d, out):
         wc.cell(row=r, column=11, value="平均").font = f(9.5, True)
         c = wc.cell(row=r, column=12, value=f"=ROUND(AVERAGE(L{first}:L{r - 1}),1)")
         c.font = f(9.5, True)
+        c.number_format = "0.0"
         c.border = BOX
         r += 2
     for label, val in d.get("calc_lines", []):
@@ -210,7 +214,8 @@ def build(d, out):
         c = wc.cell(row=r, column=4, value=val)
         c.font = f(10)
         wc.merge_cells(start_row=r, start_column=4, end_row=r, end_column=13)
-        c.alignment = Alignment(wrap_text=True)
+        c.alignment = Alignment(wrap_text=True, vertical="top")
+        wc.row_dimensions[r].height = 14 * max(1, math.ceil(len(str(val)) / 80))
         r += 1
     r += 1
     wc.cell(row=r, column=2, value="3つの価格（参考：本社の様式の式）").font = f(10.5, True, NAVY)
@@ -224,11 +229,17 @@ def build(d, out):
         c.font = f(10, True)
         r += 1
     r += 1
-    c = wc.cell(row=r, column=2, value="※上記の販売価格及び販売期間は、あくまで目安であり、それを約束するものではありません。出典：" + d.get("sources", ""))
-    c.font = f(8.5)
-    c.alignment = Alignment(wrap_text=True, vertical="top")
-    wc.merge_cells(start_row=r, start_column=2, end_row=r + 2, end_column=13)
-    wc.print_area = f"A1:M{r + 3}"
+    lines = ["※上記の販売価格及び販売期間は、あくまで目安であり、それを約束するものではありません。"]
+    if d.get("sources"):
+        lines.append("出典：" + d["sources"])
+    for txt in lines:
+        c = wc.cell(row=r, column=2, value=txt)
+        c.font = f(8.5)
+        c.alignment = Alignment(wrap_text=True, vertical="top")
+        wc.merge_cells(start_row=r, start_column=2, end_row=r, end_column=13)
+        wc.row_dimensions[r].height = 13 * max(1, math.ceil(len(txt) / 95))
+        r += 1
+    wc.print_area = f"A1:M{r}"
 
     # ------------------------------------------------------------ 写真
     wp = wb.create_sheet("写真")
