@@ -15,6 +15,8 @@
   収益      … 収益物件査定書（物件名）_261116.xlsx（シート：AP査定書・収益還元・積算・取引事例法・RR）
   土地／古家付土地 … .xls の様式。位置がまだ登録されていないため、--inspect で調べて "セル" か "見出し" で指定する
   専属専任媒介／専任媒介 … 04_媒介時書類 の 専属専任媒介契約書（A3）・専任媒介契約書（A3）（.xls）。同じく "セル" か "見出し" で指定する
+  一般媒介 … AI売買部が専任の様式にならって作った 一般媒介契約書（A3）（make_ippan_baikai.py）。"入力" に項目名で入れる
+             （様式の隠しシート「_入力セル」に位置が書いてある。甲1の住所・契約日・有効期間・登録の有無・媒介価額_総額 など）
   （.xls は LibreOffice で .xlsx に直してから入れる）
 
 入れ方（どの様式でも使える）:
@@ -96,7 +98,7 @@ TYPES = {
         "fix": {"収益還元・積算・取引事例法!B9": "=AP査定書!E19"},
     },
 }
-for _k in ("専属専任媒介", "専任媒介", "土地", "古家付土地"):
+for _k in ("専属専任媒介", "専任媒介", "一般媒介", "土地", "古家付土地"):
     TYPES.setdefault(_k, {"main": None, "calc": None, "cells": {}, "keep_default": [], "hide": []})
 
 # 採用する価格（どの方法の価格を査定額にするか）
@@ -426,6 +428,21 @@ def fill(inp):
             put(a["cell"], a[calc_in["採用"]], f"採用：{calc_in['採用']}")
         else:
             notes.append(f"採用「{calc_in['採用']}」は選べない（{', '.join(k for k in a if k != 'cell')}）")
+    # 2-2) 様式の隠しシート「_入力セル」に位置が書いてある様式（AI売買部が作った一般媒介契約書など）は、項目名で入れる
+    if "_入力セル" in bk.sheets:
+        pos = {v: f for a, (v, f) in bk.cells("_入力セル").items() if a.startswith("A") and v not in (None, "項目")}
+        mp = {}
+        for a, (v, f) in bk.cells("_入力セル").items():
+            if a.startswith("A") and v not in (None, "項目"):
+                b = bk.cells("_入力セル").get("B" + a[1:], (None, None))[0]
+                if b:
+                    mp[v] = b
+        for k, v in (inp.get("入力") or {}).items():
+            if k in mp:
+                put(mp[k], v, k)
+            else:
+                notes.append(f"「{k}」は、この様式の入力の項目にない（使える項目：{'、'.join(mp)}）")
+        bk.hide("_入力セル")
     # 3) 直接のセル指定（土地・古家付土地・媒介契約書の様式、または上書き）
     for full, v in (inp.get("セル") or {}).items():
         put(full, v, "指定")
