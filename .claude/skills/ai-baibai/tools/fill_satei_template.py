@@ -7,6 +7,12 @@
 使い方:
   python3 fill_satei_template.py 入力.json                  … 様式に値を入れて、新しい Excel を作る
   python3 fill_satei_template.py --inspect 様式.xlsx|.xls     … 様式のシート・セル・式を一覧にする（位置を調べるとき）
+  python3 fill_satei_template.py --check 様式.xlsx 種類       … 様式が登録したときと同じ形か（目印の見出しの位置）を確かめる
+  python3 fill_satei_template.py --diff 前の版.xlsx 新しい版.xlsx … 2つの版の違い（シート・見出し・式）を一覧にする
+  python3 fill_satei_template.py --newest フォルダ 名前の一部   … ファイル名の日付（_YYMMDD）が一番新しい版を選ぶ
+
+様式は定期的に変わる。毎回 00_フォーマット の一番新しい版をコピーして使い、入れる前に目印を確かめる。
+目印が合わないときは、決まったセルには入れず「様式が変わった可能性」と知らせる（違う欄に入れてしまわないため）。
   （引数なしで動かすと入力の例が出る）
 
 様式（入力の "様式"）:
@@ -100,6 +106,41 @@ TYPES = {
 }
 for _k in ("専属専任媒介", "専任媒介", "一般媒介", "土地", "古家付土地"):
     TYPES.setdefault(_k, {"main": None, "calc": None, "cells": {}, "keep_default": [], "hide": []})
+
+# 目印：決まったセルに入れる前に、様式のこの位置にこの文字があるかを確かめる（様式は定期的に変わるため）
+ANCHORS = {
+    "戸建": {"戸建査定書!D3": "価格査定書", "戸建査定書!B12": "・所在地", "戸建査定書!B24": "・土地面積",
+             f"{CALC}!B6": "現建築坪単価", f"{CALC}!H6": "観察評価", f"{CALC}!L5": "法定耐用年数",
+             f"{CALC}!D10": "土地坪単価", f"{CALC}!F15": "調整率", f"{CALC}!B29": "建築価格表"},
+    "区分MS": {"区分MS査定書!F3": "価格査定書", "区分MS査定書!B11": "・所在地", "区分MS査定書!B40": "弊社",
+               f"{CALC}!B6": "現建築坪単価", f"{CALC}!D10": "土地坪単価", f"{CALC}!F10": "持ち分",
+               f"{CALC}!B16": "取引事例①", f"{CALC}!D35": "調整率"},
+    "収益": {"AP査定書!D3": "価格査定書", "AP査定書!B12": "・所在地",
+             "収益還元・積算・取引事例法!B8": "建物総面積", "収益還元・積算・取引事例法!D8": "貸床割合",
+             "収益還元・積算・取引事例法!F8": "賃貸坪単価", "収益還元・積算・取引事例法!B24": "想定月額収入",
+             "収益還元・積算・取引事例法!B26": "表面利回り", "収益還元・積算・取引事例法!B34": "現建築坪単価",
+             "収益還元・積算・取引事例法!M34": "法定耐用年数", "収益還元・積算・取引事例法!D38": "土地坪単価",
+             "収益還元・積算・取引事例法!B43": "市況考慮", "収益還元・積算・取引事例法!H45": "想定売買価格",
+             "収益還元・積算・取引事例法!B61": "土地固定資産税評価額"},
+}
+
+
+def check_anchors(bk, kind):
+    """目印を確かめる。合わないものの一覧を返す（空なら様式は登録したときと同じ形）。"""
+    bad = []
+    cache = {}
+    for full, want in ANCHORS.get(kind, {}).items():
+        sh, a = sheet_addr(full)
+        if sh not in bk.sheets:
+            bad.append(f"{full}：シート「{sh}」がない")
+            continue
+        if sh not in cache:
+            cache[sh] = bk.cells(sh)
+        v = cache[sh].get(a, (None, None))[0]
+        if not isinstance(v, str) or norm(want) not in norm(v):
+            bad.append(f"{full}：「{want}」のはずが「{v if v not in (None, '') else '（空）'}」")
+    return bad
+
 
 # 採用する価格（どの方法の価格を査定額にするか）
 ADOPT = {
@@ -337,6 +378,12 @@ def fill(inp):
         bk.write(sh, a, value)
         (cleared if value in (None, "") else written).append(f"{sh}!{a}" + (f"（{why}）" if why else ""))
 
+    bad = check_anchors(bk, kind)
+    fixed_ok = not bad
+    if bad:
+        notes.append("【様式が変わった可能性】登録したときと見出しの位置が違うため、決まったセル（計算用紙の入力・物件名・宛名など）には入れなかった。"
+                     "--diff で前の版と比べ、位置を直してから入れ直す：" + "／".join(bad[:8]))
+        spec = dict(spec, cells={}, fix={})
     main = spec.get("main")
     ov = inp.get("概要", {})
     # 1) 物件概要（見出しを探して右の欄へ）。入力にない欄は空にする（前の案件の値を消す）
@@ -399,13 +446,13 @@ def fill(inp):
     for full, f in spec.get("fix", {}).items():
         put(full, f, "様式の壊れた式を直した")
         notes.append(f"様式の壊れた式（#REF!）を直した：{full} → {f}")
-    if kind == "収益":
+    if kind == "収益" and fixed_ok:
         # 賃貸坪単価・駐車場が空のときは 0 にして #REF! を出さない
         for k in ("賃貸坪単価", "駐車場の単価", "駐車場の台数"):
             if calc_in.get(k) in (None, ""):
                 put(spec["cells"][k], 0, f"{k}（未入力のため0）")
     # 区分MS：残存割合（様式は築年数を式に直接書いてある）・取引事例
-    if kind == "区分MS":
+    if kind == "区分MS" and fixed_ok:
         d = parse_date(ov.get("築年月日"))
         life = calc_in.get("法定耐用年数") or 47
         if d:
@@ -422,7 +469,7 @@ def fill(inp):
         if len(rows) < 4:
             notes.append(f"取引事例は{len(rows)}件。様式の平均（J29）は空の事例を除いて計算される")
     # 採用する価格
-    if kind in ADOPT and calc_in.get("採用"):
+    if kind in ADOPT and calc_in.get("採用") and fixed_ok:
         a = ADOPT[kind]
         if calc_in["採用"] in a:
             put(a["cell"], a[calc_in["採用"]], f"採用：{calc_in['採用']}")
@@ -481,7 +528,8 @@ def fill(inp):
         notes.append(f"築{age(d)}年で法定耐用年数（{life}年）を超えている。様式の式では建物の価格がマイナスになる。"
                      "判断基準（会社で決めること：残存0＋観察評価で加算、または解体費を控除）に従って直す")
     shutil.rmtree(tmp, ignore_errors=True)
-    return {"出力": out, "入れたセル": written, "空にした欄（入力なし・前の案件の値を消した）": cleared, "注意": notes}
+    return {"出力": out, "様式の形": "登録したときと同じ" if fixed_ok else "変わった可能性（決まったセルには入れていない）",
+            "入れたセル": written, "空にした欄（入力なし・前の案件の値を消した）": cleared, "注意": notes}
 
 
 def age(d):
@@ -500,7 +548,54 @@ def inspect(path):
     return out
 
 
+def diff(old_path, new_path):
+    """前の版と新しい版の様式を比べる（シートの増減・見出しの文字・式の違い）。"""
+    tmp = tempfile.mkdtemp(prefix="satei_")
+    a, b = Book(to_xlsx(old_path, tmp)), Book(to_xlsx(new_path, tmp))
+    out = {"シートの増えた": [x for x in b.sheets if x not in a.sheets], "シートの減った": [x for x in a.sheets if x not in b.sheets], "変わったセル": {}}
+    for sh in [x for x in a.sheets if x in b.sheets]:
+        ca, cb = a.cells(sh), b.cells(sh)
+        ch = []
+        for addr in sorted(set(ca) | set(cb), key=lambda x: (split_addr(x)[1], col2n(split_addr(x)[0]))):
+            va, fa = ca.get(addr, (None, None))
+            vb, fb = cb.get(addr, (None, None))
+            # 見出し（文字）と式の違いだけを見る（数字の値は案件ごとに変わるので見ない）
+            ta = va if isinstance(va, str) and not re.fullmatch(r"[\d.,\-]+", va or "") else None
+            tb = vb if isinstance(vb, str) and not re.fullmatch(r"[\d.,\-]+", vb or "") else None
+            if (ta or None) != (tb or None) or (fa or None) != (fb or None):
+                ch.append({"セル": addr, "前": fa and f"={fa}" or ta, "新": fb and f"={fb}" or tb})
+        if ch:
+            out["変わったセル"][sh] = ch
+    shutil.rmtree(tmp, ignore_errors=True)
+    return out
+
+
+def newest(folder, part):
+    """フォルダの中から、名前に part を含み、ファイル名の日付（_YYMMDD）が一番新しい様式を選ぶ。"""
+    cands = []
+    for f in os.listdir(folder):
+        if part in f and not f.startswith("~$"):
+            m = re.search(r"_(\d{6})(?:\D|$)", f)
+            cands.append((m.group(1) if m else "000000", os.path.getmtime(os.path.join(folder, f)), f))
+    if not cands:
+        return None
+    cands.sort(reverse=True)
+    return {"使う様式": os.path.join(folder, cands[0][2]), "ほかの版": [c[2] for c in cands[1:]]}
+
+
 def main(argv):
+    if len(argv) >= 4 and argv[1] == "--check":
+        tmp = tempfile.mkdtemp(prefix="satei_")
+        bad = check_anchors(Book(to_xlsx(argv[2], tmp)), argv[3])
+        print(json.dumps({"様式": argv[2], "種類": argv[3], "形": "登録したときと同じ" if not bad else "変わった可能性", "合わない目印": bad},
+                         ensure_ascii=False, indent=1))
+        return 0 if not bad else 1
+    if len(argv) >= 4 and argv[1] == "--diff":
+        print(json.dumps(diff(argv[2], argv[3]), ensure_ascii=False, indent=1))
+        return 0
+    if len(argv) >= 4 and argv[1] == "--newest":
+        print(json.dumps(newest(argv[2], argv[3]), ensure_ascii=False, indent=1))
+        return 0
     if len(argv) >= 3 and argv[1] == "--inspect":
         print(json.dumps(inspect(argv[2]), ensure_ascii=False, indent=1))
         return 0
