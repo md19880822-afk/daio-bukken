@@ -10,6 +10,7 @@
 作るもの（案件フォルダ/02_調査/）:
   場所/土地1_場所.json …      locate_parcel.py の結果（筆の形・図上面積・まわりの筆）
   地図/*.pdf                  make_maps.py の地図（広域・拡大・航空写真・重ね図・公図の参考図・用途地域・ハザード）
+  場所/近くの地価公示・地価調査.json … chika_points.py の結果（査定の規準の確認）
   場所と地図の自動調査（物件名）_YYMMDD.md   … 調査AIが物件調査報告書に使う下書き
 """
 import json
@@ -19,6 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import chika_points as CP  # noqa: E402
 import locate_parcel as LP  # noqa: E402
 import make_maps as MM  # noqa: E402
 
@@ -230,12 +232,31 @@ def run(spec, case_dir, cache=None, with_maps=True):
             L.append(f"| {f['種類']} | {f['用紙']} | 02_調査/地図/{os.path.basename(f['PDF'])} |")
         L += ["", "冊子の構成表は、担当者の地図・公図・航空写真がないときだけ、これらを使う（fallback_files）。"]
 
+    # 近くの地価公示・地価調査（査定の規準の確認）
+    chika = None
+    if "中心" in merged:
+        try:
+            pref = ((locs[0].get("中心の住所（国土地理院）") or {}).get("muniCd") or "47")[:2]
+            chika = CP.points(merged["中心"]["lat"], merged["中心"]["lon"], pref=pref, n=8, cache=cache)
+        except Exception as e:  # noqa: BLE001
+            chika = {"エラー": str(e)}
+    if chika and "近い地点" in chika:
+        with open(os.path.join(out_dir, "場所", "近くの地価公示・地価調査.json"), "w", encoding="utf-8") as f:
+            json.dump(chika, f, ensure_ascii=False, indent=1)
+        L += ["", "## 4-2. 近くの地価公示・地価調査（査定の規準の確認）", "",
+              "査定AIは、取引事例から出した単価を、この表の **同じ用途の近い地点** と比べ、規模・地域・個別の違いで説明する。差が大きい（目安±15%超）ときは理由を書く。", "",
+              CP.table_md(chika), ""]
+        for key in ("住宅地の近い3地点", "商業地の近い3地点"):
+            a = chika.get(key)
+            if a:
+                L.append(f"- {key}の平均：{a['平均_円㎡']:,}円/㎡（{a['平均_坪単価_万円']}万円/坪、平均の距離 {a['平均の距離_km']}km）")
+        L += [f"- {n}" for n in chika["注意"]]
     L += ["", "## 6. 役所・法務局・現地で確かめること（★は当てはまりそうなもの）", "",
           "| | 確かめること | 理由・AIの見立て | どこで |", "|---|---|---|---|"]
     for row in checklist(spec["土地"][0], locs[0], maps):
         L.append("| " + " | ".join(row) + " |")
     L += ["", "## 7. 出典と注意", ""]
-    srcs = sorted({l.get("出典") for l in locs if l.get("出典")} | set((maps or {}).get("出典", [])))
+    srcs = sorted({l.get("出典") for l in locs if l.get("出典")} | set((maps or {}).get("出典", [])) | set((chika or {}).get("出典", [])))
     for s in srcs:
         L.append(f"- {s}")
     notes = sorted({n for l in locs for n in l.get("注意", [])} | set((maps or {}).get("注意", [])))
@@ -247,6 +268,7 @@ def run(spec, case_dir, cache=None, with_maps=True):
     return {"報告の下書き": md, "見つかった": [l.get("見つかった") for l in locs], "面積の食い違い": ng,
             "地図": [f["PDF"] for f in (maps or {}).get("ファイル", [])],
             "用途地域": (maps or {}).get("用途地域", {}).get("判定"),
+            "近くの地価（住宅地3地点の平均）": ((chika or {}).get("住宅地の近い3地点") or {}).get("平均_坪単価_万円"),
             "ハザード": {k: v["判定"] for k, v in ((maps or {}).get("ハザード") or {}).items()}}
 
 
