@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""会社の査定書の様式（SharePoint 売買チーム/00_フォーマット/01_査定書 の Excel）に値を入れる道具。
+"""会社の様式（SharePoint 売買チーム/00_フォーマット の Excel）に値を入れる道具。査定書と媒介契約書に使う。
 
-査定書は、この様式を基本にする（代表の決定 2026.11.29）。様式をコピーし、決まったセルに値を入れる。
+査定書（01_査定書）・媒介契約書（04_媒介時書類）は、この様式を基本にする（代表の決定 2026.11.29）。様式をコピーし、決まったセルに値を入れる。
 会社の式・書式・印刷の設定・ロゴはそのまま残す（Excel の中身を直接書き換えるため）。
 
 使い方:
@@ -13,8 +13,14 @@
   戸建      … 戸建査定書（物件名）_261116.xlsx（シート：戸建査定書・計算用紙）
   区分MS    … 区分収益ＭＳ査定書（物件名）_261116.xlsx（シート：区分MS査定書・計算用紙）
   収益      … 収益物件査定書（物件名）_261116.xlsx（シート：AP査定書・収益還元・積算・取引事例法・RR）
-  土地／古家付土地 … .xls の様式。位置がまだ登録されていないため、--inspect で調べて "セル" で指定する
+  土地／古家付土地 … .xls の様式。位置がまだ登録されていないため、--inspect で調べて "セル" か "見出し" で指定する
+  専属専任媒介／専任媒介 … 04_媒介時書類 の 専属専任媒介契約書（A3）・専任媒介契約書（A3）（.xls）。同じく "セル" か "見出し" で指定する
   （.xls は LibreOffice で .xlsx に直してから入れる）
+
+入れ方（どの様式でも使える）:
+  "セル":   {"シート名!C12": 値}                       … 番地を決めて入れる
+  "見出し": [{"文字": "有効期間", "右": 3, "下": 0, "値": 3, "シート": "（省略可）", "何番目": 1}]
+            … その文字を含むセルを探し、そこから右・下へずらしたセルに入れる（.xls の様式で位置が少し変わっても入る）
 
 してくれること:
   - 物件概要の欄は、見出しの文字（・所在地 など）を探して、その右の欄に入れる。入力にない欄は空にする
@@ -90,6 +96,9 @@ TYPES = {
         "fix": {"収益還元・積算・取引事例法!B9": "=AP査定書!E19"},
     },
 }
+for _k in ("専属専任媒介", "専任媒介", "土地", "古家付土地"):
+    TYPES.setdefault(_k, {"main": None, "calc": None, "cells": {}, "keep_default": [], "hide": []})
+
 # 採用する価格（どの方法の価格を査定額にするか）
 ADOPT = {
     "区分MS": {"cell": f"{CALC}!B41", "取引事例": "=H36", "再調達": "=H13"},
@@ -417,9 +426,28 @@ def fill(inp):
             put(a["cell"], a[calc_in["採用"]], f"採用：{calc_in['採用']}")
         else:
             notes.append(f"採用「{calc_in['採用']}」は選べない（{', '.join(k for k in a if k != 'cell')}）")
-    # 3) 直接のセル指定（土地・古家付土地の様式、または上書き）
+    # 3) 直接のセル指定（土地・古家付土地・媒介契約書の様式、または上書き）
     for full, v in (inp.get("セル") or {}).items():
         put(full, v, "指定")
+    # 3-2) 見出しの文字からの位置で入れる
+    for h in inp.get("見出し") or []:
+        want = norm(h["文字"])
+        sheets = [h["シート"]] if h.get("シート") else list(bk.sheets)
+        found = []
+        for sh in sheets:
+            if sh not in bk.sheets:
+                continue
+            for a, (v, f) in sorted(bk.cells(sh).items(), key=lambda x: (split_addr(x[0])[1], col2n(split_addr(x[0])[0]))):
+                if isinstance(v, str) and want and want in norm(v):
+                    found.append((sh, a))
+        n = int(h.get("何番目", 1))
+        if len(found) < n:
+            notes.append(f"見出し「{h['文字']}」が見つからない（{n}番目）。--inspect で位置を確かめ、\"セル\" で指定する")
+            continue
+        sh, a = found[n - 1]
+        col, row = split_addr(a)
+        tgt = f"{n2col(col2n(col) + int(h.get('右', 1)))}{row + int(h.get('下', 0))}"
+        put(f"{sh}!{tgt}", h.get("値"), f"見出し「{h['文字']}」から")
     # 4) 社内のシート・別の物件のシートを隠す
     for sh in set(spec.get("hide", []) + ["Sheet1"] + list(inp.get("隠すシート", []))):
         if sh in bk.sheets:
