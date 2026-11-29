@@ -289,6 +289,18 @@ def stamp_number(page, n, total):
 
 
 # ---------------------------------------------------------------- 本体
+def _resolve(patterns, base):
+    files = []
+    for f in patterns:
+        p = f if os.path.isabs(f) else os.path.join(base, f)
+        if any(ch in f for ch in "*?["):  # パターン（例：写真/*.jpg）
+            hit = sorted(glob.glob(p))
+            files.extend(h for h in hit if os.path.isfile(h) and h not in files)
+        elif os.path.exists(p) and p not in files:
+            files.append(p)
+    return files
+
+
 def build(spec_path, out_path):
     spec = json.load(open(spec_path, encoding="utf-8"))
     base = spec.get("base_dir") or os.path.dirname(os.path.abspath(spec_path))
@@ -301,16 +313,18 @@ def build(spec_path, out_path):
     for sec in spec["sections"]:
         name = sec["name"]
         target = sec.get("size", "auto")
-        files = []
+        files = _resolve(sec.get("files", []), base)
         for f in sec.get("files", []):
-            p = f if os.path.isabs(f) else os.path.join(base, f)
-            if any(ch in f for ch in "*?["):  # パターン（例：写真/*.jpg）
-                hit = sorted(glob.glob(p))
-                files.extend(h for h in hit if os.path.isfile(h) and h not in files)
-            elif os.path.exists(p):
-                files.append(p)
-            elif sec.get("required", False):
+            if not any(ch in f for ch in "*?[") and not os.path.exists(f if os.path.isabs(f) else os.path.join(base, f)) \
+                    and sec.get("required", False) and not sec.get("fallback_files"):
                 notes.append(f"見つからないファイル：{name}／{f}")
+        if not files and sec.get("fallback_files"):
+            # 人が入れた資料がないときだけ、AIが作った資料（地図など）を使う
+            files = _resolve(sec["fallback_files"], base)
+            if files:
+                target = sec.get("fallback_size", target)
+                notes.append(f"{name}：担当者の資料がないため、AIが作った資料を入れました（{', '.join(os.path.basename(f) for f in files)}）。"
+                             "社外に出す前に、担当者が中身と出典の表示を確かめる。")
         if not files:
             if sec.get("required", False):
                 missing.append(f"{name}" + (f"（{sec['how']}）" if sec.get("how") else ""))
