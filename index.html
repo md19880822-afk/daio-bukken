@@ -6589,10 +6589,12 @@ function ruleCopy() {
   if (area || tsubo) out.title = title;
   const road0 = String(d.road || "").split("／")[0], rname = (road0.match(/（[^）]*・([^）]+)）/) || [])[1] || "";
   const c1 = [rail && `${/ゆいレール|モノレール/.test(rail.line) ? "ゆいレール" : rail.line}「${stName(rail.stop)}」${rail.walk}`, bus && mins(bus) <= 10 && `バス停「${bus.stop}」${bus.walk}`].filter(Boolean).join("・");
-  if (c1 || rname) out.catch1 = `${c1}${c1 ? "。" : ""}${rname ? `${rname}に面した立地です。` : ""}`.slice(0, 52);
+  // 枠に入る長さまで、文の切れ目で足していく（文の途中で切らない）
+  const fit = (parts, n) => { const ps = parts.filter(Boolean); let o = ""; for (const p of ps) { if ((o + p).length <= n) o += p; else break; } return o || (ps[0] || "").slice(0, n); };
+  if (c1 || rname) out.catch1 = fit([c1 && `${c1}。`, rname && `${rname}に面した立地です。`], 52);
   const z = normZone(d.zoning), use = ZONE_CATCH[z] || "";
   const lot = S.site?.cornerType === "角地" ? "角地" : S.site?.shape === "整形地" ? "整形地" : "敷地";
-  if (z || tsubo) out.catch2 = `${z ? `${z}${d.yoseki ? "・容積率" + d.yoseki : ""}` : ""}${z && tsubo ? "、" : ""}${tsubo ? `約${tsubo}坪の${tsubo >= 100 ? "まとまった" : ""}${lot}` : ""}。${use ? use + "です。" : ""}`.slice(0, 57);
+  if (z || tsubo) out.catch2 = fit([`${z ? `${z}${d.yoseki ? "・容積率" + d.yoseki : ""}` : ""}${z && tsubo ? "、" : ""}${tsubo ? `約${tsubo}坪の${tsubo >= 100 ? "まとまった" : ""}${lot}` : ""}。`, use && `${use}です。`], 57);
   return out;
 }
 function draftCopy(why) {
