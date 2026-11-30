@@ -4057,21 +4057,39 @@ window.__CMAPS={"RKSJ-V":"A+BSQ29weXJpZ2h0IDE5OTAtMjAwOSBBZG9iZSBTeXN0ZW1zIEluY2
     if (tags.amenity === "ferry_terminal") return "港・ターミナル";
     return "";
   }
-  const OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"];
+  // 公開の Overpass サーバーは混み合うことがあるため、少しずつずらして複数のサーバーに問い合わせ、最初に返ってきた結果を使う
+  const OVERPASS = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter", "https://overpass.kumi.systems/api/interpreter", "https://overpass.private.coffee/api/interpreter"];
+  function overpass(ql, total = 55000, gap = 4000) {
+    return new Promise((resolve, reject) => {
+      const ctls = [], errs = []; let i = 0, pending = 0, done = false, next = null;
+      const finish = (v, bad) => { if (done) return; done = true; clearTimeout(next); clearTimeout(all); ctls.forEach(c => { try { c.abort(); } catch { } }); bad ? reject(v) : resolve(v); };
+      const all = setTimeout(() => finish(fail("timeout", "地図サービスが混み合っています"), true), total);
+      const launch = () => {
+        if (done || i >= OVERPASS.length) return;
+        const ep = OVERPASS[i++], c = new AbortController(); ctls.push(c); pending++;
+        clearTimeout(next); next = setTimeout(launch, gap);
+        fetch(ep, { method: "POST", body: new URLSearchParams({ data: ql }), signal: c.signal })
+          .then(r => { if (!r.ok) throw fail("http", `HTTP ${r.status}`); return r.json(); })
+          .then(j => { if (!j || !Array.isArray(j.elements) || (!j.elements.length && /error|timed out/i.test(j.remark || ""))) throw fail("overpass", j?.remark || "bad"); finish(j); })
+          .catch(e => { if (done) return; errs.push(e); pending--; if (i < OVERPASS.length) launch(); else if (pending <= 0) finish(errs[errs.length - 1] || fail("overpass"), true); });
+      };
+      launch();
+    });
+  }
+  // 半径の代わりに四角い範囲（bbox）で問い合わせる（タグの索引が効いて速い）。半径の外は手元で除く
+  const bbox = (pt, r) => { const dLat = r / 111320, dLng = r / (111320 * Math.cos(pt.lat * Math.PI / 180)); return [pt.lat - dLat, pt.lng - dLng, pt.lat + dLat, pt.lng + dLng].map(v => v.toFixed(6)).join(","); };
+  const radiusOf = cat => (CATS.find(c => c.cat === cat) || CATS.find(c => c.cat === "学校")).r;
   async function facilities(pt) {
-    const parts = CATS.map(c => `nwr(around:${c.r},${pt.lat},${pt.lng})${c.q}[name];`).join("\n");
+    const parts = CATS.map(c => `nwr${c.q}[name](${bbox(pt, c.r)});`).join("\n");
     const ql = `[out:json][timeout:25];\n(\n${parts}\n);\nout tags center 900;`;
-    let data = null, lastErr = null;
-    for (const ep of OVERPASS) {
-      try { data = await getJSON(ep, { method: "POST", body: new URLSearchParams({ data: ql }) }, 35000); break; } catch (e) { lastErr = e; }
-    }
-    if (!data) throw lastErr || fail("overpass");
+    const data = await overpass(ql);
     const out = [];
     for (const el of data.elements || []) {
       const tags = el.tags || {}, name = tags["name:ja"] || tags.name || ""; if (!name) continue;
       const lat = el.lat ?? el.center?.lat, lng = el.lon ?? el.center?.lon; if (lat == null || lng == null) continue;
       const cat = catOf(tags); if (!cat) continue;
-      out.push({ cat, name, lat, lng, straight: Math.round(dist(pt, { lat, lng })), op: String(tags.operator || tags.network || "").slice(0, 40), brand: String(tags["brand:ja"] || tags.brand || "").slice(0, 30) });
+      const straight = Math.round(dist(pt, { lat, lng })); if (straight > radiusOf(cat)) continue;
+      out.push({ cat, name, lat, lng, straight, op: String(tags.operator || tags.network || "").slice(0, 40), brand: String(tags["brand:ja"] || tags.brand || "").slice(0, 30) });
     }
     // 同じ名前は近い方だけ（バス停は上り・下りで2つあることが多い）
     const seen = new Map();
@@ -4105,7 +4123,7 @@ window.__CMAPS={"RKSJ-V":"A+BSQ29weXJpZ2h0IDE5OTAtMjAwOSBBZG9iZSBTeXN0ZW1zIEluY2
     return { ok, by: "route" };
   }
 
-  window.Near = { geocode, elevation, facilities, walkRoutes, dist, walkMin, CATS: CATS.map(c => c.cat) };
+  window.Near = { geocode, elevation, facilities, walkRoutes, overpass, dist, walkMin, CATS: CATS.map(c => c.cat) };
 })();
 
 </script>
