@@ -4385,11 +4385,13 @@ window.__CMAPS={"RKSJ-V":"A+BSQ29weXJpZ2h0IDE5OTAtMjAwOSBBZG9iZSBTeXN0ZW1zIEluY2
     // 4) 外周の線ごとに、外側が何かを見る：地番のない道路（道・長狭物・無地番）／地番のある道路（国土地理院の道路と重なる細長い筆）／隣地／水路
     const hasEdges = G.edges.length > 0;
     const clInside = f => { let n = 0; for (const c of G.cls) for (let i = 1; i < c.pts.length; i++) { const [ax, ay] = c.pts[i - 1], [bx, by] = c.pts[i], L = Math.hypot(bx - ax, by - ay); for (let t = 0; t <= L; t += 1) if (inF(f, ax + (bx - ax) * t / L, ay + (by - ay) * t / L)) n++; } return n; };
-    // 筆の細さ（同じ面積・周長の長方形の短い辺≒幅）と細長さ（長い辺÷短い辺）
-    const shapeOf = f => { const r = f.rings.reduce((m, x) => (ringArea(x) > ringArea(m) ? x : m), f.rings[0]); const a = ringArea(r), p = ringLen(r); if (!p) return { w: 99, el: 1 }; const h = p / 4, d = Math.sqrt(Math.max(0, h * h - a)); return { w: h - d || 2 * a / p, el: (h + d) / Math.max(0.1, h - d) }; };
+    // 筆の細さ（同じ面積・周長の長方形の短い辺≒幅）・長さ・細長さ
+    const shapeOf = f => { const r = f.rings.reduce((m, x) => (ringArea(x) > ringArea(m) ? x : m), f.rings[0]); const a = ringArea(r), p = ringLen(r); if (!p) return { w: 99, long: 0, el: 1 }; const h = p / 4, d = Math.sqrt(Math.max(0, h * h - a)); return { w: h - d || 2 * a / p, long: h + d, el: (h + d) / Math.max(0.1, h - d) }; };
+    // 筆の外周のうち、国土地理院の道路縁から2m以内にある割合（道路の筆は両側が道路縁に沿う）
+    const edgeAlign = f => { let n = 0, k = 0; for (const [ax, ay, bx, by] of f.segs) { const L = Math.hypot(bx - ax, by - ay); for (let t = 0; t <= L; t += 1.5) { const x = ax + (bx - ax) * t / L, y = ay + (by - ay) * t / L; k++; let near = false; for (const e of G.edges) { for (let i = 1; i < e.length && !near; i++) if (segNear(x, y, e[i - 1][0], e[i - 1][1], e[i][0], e[i][1])[0] <= 2) near = true; if (near) break; } if (near) n++; } } return k ? n / k : 0; };
     const nbCache = new Map();
-    // 地番のある道路の筆：国土地理院の道路中心線が中を通る細長い筆（幅30m以内・長さが幅の3倍以上、または幅12m以内）
-    const roadLot = (f, phys) => { if (!nbCache.has(f)) { const sh = shapeOf(f), c = clInside(f) >= 3; nbCache.set(f, { c, sh }); } const { c, sh } = nbCache.get(f); return (c && sh.w <= 30 && sh.el >= 3) || (c && sh.w <= 12) || (!!phys && sh.w <= 12); };
+    // 地番のある道路の筆：細長い筆（幅30m以内）で、国土地理院の道路中心線が筆の長さの3割以上（10m以上）中を通るか、外周の半分近くが道路縁に沿うもの
+    const roadLot = f => { if (!nbCache.has(f)) { const sh = shapeOf(f); nbCache.set(f, sh.w <= 30 && (clInside(f) >= Math.max(10, 0.3 * sh.long) || (G.edges.length > 0 && sh.el >= 2 && edgeAlign(f) >= 0.45))); } return nbCache.get(f); };
     for (const e of ext) {
       const f = whoAt(e.mx + e.ox * 0.8, e.my + e.oy * 0.8); e.nb = f;
       // 国土地理院の道路縁：境界のすぐ外（3m以内）から道路が始まり、その先にもう一方の道路縁があるか
@@ -4402,7 +4404,7 @@ window.__CMAPS={"RKSJ-V":"A+BSQ29weXJpZ2h0IDE5OTAtMjAwOSBBZG9iZSBTeXN0ZW1zIEluY2
       e.front = e.kind === "road" ? true
         : e.kind === "narrow" ? (e.physW != null || (e.tc != null && e.tc <= 25) || !hasEdges)
         : e.kind === "gap" ? (e.physW != null || (e.tc != null && e.tc <= 20))
-        : e.kind === "lot" ? roadLot(f, e.physW != null) : false;
+        : e.kind === "lot" ? roadLot(f) : false;
     }
     // 道路の幅（道路敷）：外周から外向きに進み、向かい側の地番のある土地・水路に当たるまで（地番のある道路の筆は、その筆を出るまで）
     const across = (x, y, ox, oy, own) => { for (let t = 0.3; t <= 60; t += 0.2) { const qx = x + ox * t, qy = y + oy * t; if (inSubj(qx, qy)) return null; const f = whoAt(qx, qy); if (own ? f !== own && !(f && (roadNo(f.no) || narrowNo(f.no) || roadLot(f))) : f && (/^\d/.test(f.no) ? !roadLot(f) : waterNo(f.no))) return t; } return null; };
