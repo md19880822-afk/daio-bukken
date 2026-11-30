@@ -340,7 +340,7 @@ table.gai td.price{font-size:calc(var(--fs) * 1.6);font-weight:900;text-align:ce
         <div><label class="f" for="memoTanto">担当者 <span class="note">（手入力できます）</span></label><input class="in" id="memoTanto" list="tantoList" autocomplete="off" placeholder="例）山田太郎 090-1234-5678"><datalist id="tantoList"></datalist></div>
       </div>
       <label class="chk"><input type="checkbox" id="hiAcc" checked> 高精度モード（時間はかかりますが、より慎重に読み取ります）</label>
-      <label class="chk"><input type="checkbox" id="webOn" checked> 周辺環境とネットの情報を調べて、アピールポイントに使う <span class="note" id="webOnNote">（周辺の施設・徒歩の道のり・標高を地図で調べます。無料）</span></label>
+      <label class="chk"><input type="checkbox" id="webOn" checked> 周辺環境とネットの情報を調べて、アピールポイントに使う <span class="note" id="webOnNote">（周辺の施設・徒歩の道のり・前面道路と間口・学校区・標高を地図で調べます。無料）</span></label>
       <button class="btn primary go" id="btnGen" type="button">物件資料を自動作成</button>
       <div class="status" id="status" aria-live="polite"></div>
       <details class="sec" style="margin-top:12px" id="webSec">
@@ -579,6 +579,7 @@ table.gai td.price{font-size:calc(var(--fs) * 1.6);font-weight:900;text-align:ce
       if (/credit balance|billing/i.test(msg)) throw err("no_credit", msg);
       if (r.status === 429 || r.status === 529 || type === "rate_limit_error" || type === "overloaded_error") throw err("rate_limited", msg);
       if (r.status === 413 || /prompt is too long|too large|request_too_large/i.test(msg + type)) throw err("prompt_too_large", msg);
+      if (r.status === 400 && /web[ _-]?fetch/i.test(msg)) throw err("web_fetch_off", msg); // 組織の設定でページの読み込みが無効
       if (r.status === 400 && /web[ _-]?search/i.test(msg)) throw err("web_search_off", msg); // 組織の設定でネット検索が無効
       if (r.status === 404 || type === "not_found_error" || /model/i.test(msg) && r.status === 400 && !/image/i.test(msg)) throw err("bad_model", msg);
       if (/image/i.test(msg)) throw err("image_rejected", msg);
@@ -598,8 +599,15 @@ table.gai td.price{font-size:calc(var(--fs) * 1.6);font-weight:900;text-align:ce
     if (wantJson) body.system = "あなたは日本の不動産会社の資料作成を手伝うアシスタントです。依頼された内容をJSONだけで答えてください。前置き・説明・コードブロックの記号は付けないでください。";
     // ネット検索（Anthropic のサーバーで検索する。検索1回あたり約1.6円＋読んだ分のトークン）
     const ws = opts.webSearch;
-    if (ws) body.tools = [{ type: "web_search_20250305", name: "web_search", max_uses: ws.maxUses || 4, user_location: Object.assign({ type: "approximate", country: "JP", region: "Okinawa", timezone: "Asia/Tokyo" }, ws.city ? { city: ws.city } : {}) }];
-    let j = await post(c.key, body, opts.signal); track(j, model);
+    if (ws) {
+      body.tools = [{ type: "web_search_20250305", name: "web_search", max_uses: ws.maxUses || 4, user_location: Object.assign({ type: "approximate", country: "JP", region: "Okinawa", timezone: "Asia/Tokyo" }, ws.city ? { city: ws.city } : {}) }];
+      // 検索で見つけた市町村の資料（PDFを含む）を開いて確かめる（追加料金なし・読んだ分のトークンだけ）
+      if (ws.fetch) body.tools.push({ type: "web_fetch_20250910", name: "web_fetch", max_uses: ws.fetch, max_content_tokens: 20000 });
+    }
+    let j;
+    try { j = await post(c.key, body, opts.signal); }
+    catch (e) { if (e && e.code === "web_fetch_off" && body.tools) { body.tools = body.tools.filter(t => t.name !== "web_fetch"); j = await post(c.key, body, opts.signal); } else throw e; }
+    track(j, model);
     let blocks = (j.content || []).slice();
     // 長い検索は途中で一度止まる（pause_turn）ので、止まったところから続けてもらう
     for (let i = 0; i < 4 && j.stop_reason === "pause_turn"; i++) {
@@ -610,7 +618,7 @@ table.gai td.price{font-size:calc(var(--fs) * 1.6);font-weight:900;text-align:ce
     if (j.stop_reason === "refusal") throw err("refused");
     if (!ws) { const text = textOf(blocks); return wantJson ? parseJSON(text) : text; }
     // 検索の結果：最後の検索より後の文章が答え。出典（引用したページと検索で見たページ）も集める
-    const last = blocks.map(b => b && b.type).lastIndexOf("web_search_tool_result");
+    const types = blocks.map(b => b && b.type), last = Math.max(types.lastIndexOf("web_search_tool_result"), types.lastIndexOf("web_fetch_tool_result"));
     const src = new Map(), errs = [];
     for (const b of blocks) {
       if (!b) continue;
@@ -619,8 +627,9 @@ table.gai td.price{font-size:calc(var(--fs) * 1.6);font-weight:900;text-align:ce
         if (Array.isArray(b.content)) { for (const r of b.content) if (r && /^https:\/\//.test(r.url || "") && !src.has(r.url)) src.set(r.url, { url: r.url, title: r.title || "", age: r.page_age || "" }); }
         else if (b.content && b.content.error_code) errs.push(b.content.error_code);
       }
+      if (b.type === "web_fetch_tool_result" && b.content && /^https:\/\//.test(b.content.url || "") && !src.has(b.content.url)) src.set(b.content.url, { url: b.content.url, title: (b.content.content && b.content.content.title) || "", fetched: true });
     }
-    const searches = blocks.filter(b => b && b.type === "server_tool_use").length;
+    const searches = blocks.filter(b => b && b.type === "server_tool_use" && b.name === "web_search").length;
     let out;
     if (wantJson) { try { out = parseJSON(textOf(blocks.slice(last + 1))); } catch { out = parseJSON(textOf(blocks)); } }
     else out = { text: textOf(blocks.slice(last + 1)) };
@@ -716,7 +725,7 @@ table.gai td.price{font-size:calc(var(--fs) * 1.6);font-weight:900;text-align:ce
 })();
 
 </script>
-<script data-app="shell">window.__SHELL="\u003c!DOCTYPE html>\n\u003chtml lang=\"ja\">\n\u003chead>\n\u003cmeta charset=\"utf-8\">\n\u003cmeta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\u003cmeta name=\"robots\" content=\"noindex,nofollow\">\n\u003ctitle>大央ハウジング 物件資料メーカー\u003c/title>\n\u003clink rel=\"preconnect\" href=\"https://fonts.googleapis.com\">\n\u003clink rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin>\n\u003clink href=\"https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700;900&family=Noto+Serif+JP:wght@600;800&display=swap\" rel=\"stylesheet\">\n\u003cstyle>\n/* Layout: left = 資料投入・確認 / right = A4プレビュー（印刷物そのもの） */\n:root{\n  --bg:#eef1f4; --panel:#ffffff; --ink:#1b2430; --muted:#5d6977; --line:#d6dde4;\n  --accent:#1f3a5f; --accent-soft:#e3eaf3; --cta:#e2580e; --cta-ink:#fff;\n  --warn:#b7791f; --warn-soft:#fdf3dd; --ok:#2f7d4f; --ok-soft:#e2f2e8; --bad:#b42318; --bad-soft:#fde8e6;\n  --f-body:\"Noto Sans JP\",\"Hiragino Sans\",\"Yu Gothic\",sans-serif;\n  --f-display:\"Noto Serif JP\",\"Hiragino Mincho ProN\",\"Yu Mincho\",serif;\n  color-scheme:light;\n}\n@media (prefers-color-scheme: dark){\n  :root:not([data-theme=\"light\"]){\n    --bg:#12171d; --panel:#1b222b; --ink:#e7ecf1; --muted:#9aa7b4; --line:#2e3844;\n    --accent:#8db4e2; --accent-soft:#223246; --cta:#f07a35; --cta-ink:#1a0f08;\n    --warn:#e8b45a; --warn-soft:#3a2f1a; --ok:#6fcf97; --ok-soft:#1d3427; --bad:#f19a8f; --bad-soft:#3b1f1c; color-scheme:dark;\n  }\n}\n:root[data-theme=\"dark\"]{\n  --bg:#12171d; --panel:#1b222b; --ink:#e7ecf1; --muted:#9aa7b4; --line:#2e3844;\n  --accent:#8db4e2; --accent-soft:#223246; --cta:#f07a35; --cta-ink:#1a0f08;\n  --warn:#e8b45a; --warn-soft:#3a2f1a; --ok:#6fcf97; --ok-soft:#1d3427; --bad:#f19a8f; --bad-soft:#3b1f1c; color-scheme:dark;\n}\n*{box-sizing:border-box}\nhtml,body{height:100%;margin:0}\nbody{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:14px;line-height:1.55}\nbutton,input,select,textarea{font:inherit;color:inherit}\n:focus-visible{outline:2px solid var(--cta);outline-offset:2px}\na{color:var(--accent)}\n.top{display:flex;align-items:center;gap:14px;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;flex-wrap:wrap}\n.brand{display:flex;flex-direction:column;line-height:1.25}\n.brand b{font-family:var(--f-display);font-size:18px;letter-spacing:.04em}\n.brand span{font-size:11px;color:var(--muted)}\n.top .sp{flex:1}\n.aichip{font-size:12px;padding:4px 10px;border-radius:12px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}\n.aichip.full{background:var(--ok-soft);color:var(--ok)}\n.aichip.text,.aichip.none{background:var(--bad-soft);color:var(--bad)}\n.btn{border:1px solid var(--line);background:var(--panel);border-radius:6px;padding:8px 14px;cursor:pointer;font-weight:500;white-space:nowrap}\n.btn:hover{border-color:var(--accent)}\n.btn.primary{background:var(--cta);border-color:var(--cta);color:var(--cta-ink);font-weight:700}\n.btn.primary:hover{filter:brightness(1.06)}\n.btn.ghost{background:transparent}\n.btn:disabled{opacity:.5;cursor:not-allowed}\n.btn.sm{padding:4px 9px;font-size:12px}\n.wrap{display:grid;grid-template-columns:minmax(370px,460px) 1fr;min-height:calc(100% - 60px)}\n.side{background:var(--panel);border-right:1px solid var(--line);padding:18px 18px 60px;overflow:auto;max-height:calc(100vh - 60px);position:sticky;top:60px}\n.stage{padding:24px;overflow:auto;min-width:0}\n.step{margin-bottom:22px}\n.step h2{font-size:13px;letter-spacing:.06em;color:var(--accent);margin:0 0 8px;display:flex;align-items:center;gap:8px}\n.step h2 .n{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--accent);color:var(--panel);font-size:11px}\n.drop{border:2px dashed var(--line);border-radius:10px;padding:18px;text-align:center;cursor:pointer;transition:border-color .15s, background .15s}\n.drop:hover,.drop.over{border-color:var(--cta);background:var(--accent-soft)}\n.drop strong{display:block;font-size:15px}\n.drop small{color:var(--muted)}\n.bin{margin-top:12px;border:1px solid var(--line);border-radius:8px;overflow:hidden}\n.bin-h{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;background:var(--accent-soft);font-size:12px;font-weight:700}\n.bin-h em{font-style:normal;font-weight:500;color:var(--muted)}\n.bin ul{list-style:none;margin:0;padding:0}\n.bin li{display:flex;align-items:center;gap:6px;padding:6px 10px;border-top:1px solid var(--line);font-size:12px;flex-wrap:wrap}\n.bin li .nm{flex:1;min-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.bin li img{width:44px;height:32px;object-fit:cover;border-radius:3px;border:1px solid var(--line)}\n.bin li select,.bin li input[type=text]{font-size:12px;padding:2px 4px;border:1px solid var(--line);border-radius:4px;background:var(--panel)}\n.bin li input.cap{flex-basis:100%;margin-left:50px}\n.bin .empty{padding:8px 10px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}\n.bin li .ri{flex-basis:100%;font-size:11px;line-height:1.45;padding-left:2px}\n.bin li .pgsel{width:58px;padding:2px 5px;font-size:11px;border:1px solid var(--line);border-radius:4px}\n.sheet .wavg{font-size:.86em;font-weight:500;color:#333}\n.sheet.docp{display:flex;align-items:center;justify-content:center;padding:22px;background:#fff}\n.sheet.docp img{max-width:100%;max-height:100%;object-fit:contain;box-shadow:0 0 0 1px #d6d6d6}\n.sheet.docp .docload{color:#888;font-size:18px}\n.sheet.docp .docbadge{position:absolute;right:18px;bottom:16px;background:rgba(31,58,95,.93);color:#fff;font-size:17px;line-height:1.45;padding:8px 14px;border-radius:6px;text-align:right}\n.sheet.docp .docbadge small{font-size:13px;opacity:.9}\n.order{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin:0 0 14px}\n.order>summary{cursor:pointer;padding:10px 14px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;list-style:none}\n.order>summary::-webkit-details-marker{display:none}\n.order>summary::before{content:\"▸\";color:var(--muted)}\n.order[open]>summary::before{content:\"▾\"}\n.order-body{padding:0 14px 12px}\n.order-body>.note{margin:0 0 6px}\n.order-list{list-style:none;margin:0 0 10px;padding:0;border:1px solid var(--line);border-radius:8px;overflow:hidden}\n.order-list li{display:flex;align-items:center;gap:8px;padding:6px 8px;border-top:1px solid var(--line);background:var(--panel);font-size:13px}\n.order-list li:first-child{border-top:0}\n.order-list li .grip{width:16px;flex:none;color:var(--muted);cursor:grab;user-select:none;text-align:center;letter-spacing:-2px}\n.order-list li .no{min-width:48px;flex:none;font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}\n.order-list li img,.order-list li .ph0{width:42px;height:32px;flex:none;object-fit:cover;border:1px solid var(--line);border-radius:3px;background:var(--bg);display:inline-grid;place-items:center;font-size:16px}\n.order-list li .tt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.order-list li select{font-size:12px;max-width:112px;padding:2px 4px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--ink)}\n.order-list li .kind{font-size:12px;color:var(--muted);min-width:56px;text-align:center}\n.order-list li.fixed{background:var(--bg)}\n.order-list li.fixed .grip{cursor:default}\n.order-list li.off{opacity:.6}\n.order-list li.sep{background:var(--bg);color:var(--muted);font-size:12px;padding:5px 10px}\n.order-list li.dragging{opacity:.4}\n.order-list li.drop-before{box-shadow:inset 0 3px 0 var(--cta)}\n.order-list li.drop-after{box-shadow:inset 0 -3px 0 var(--cta)}\n.memo-h{display:flex;align-items:flex-end;justify-content:space-between;gap:8px;margin-bottom:4px}\n.memo-h label.f{margin:0}\n.memo-h .note{font-weight:400;margin-left:4px}\n.btn.mic{flex:none;white-space:nowrap}\n.btn.mic.rec{background:#fee2e2;border-color:#ef4444;color:#b91c1c}\n.mic-live{font-size:12px;color:var(--muted);line-height:1.5}\n.mic-live:not(:empty){padding:4px 2px 0}\n.memo-foot{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin:6px 0 10px}\n.memo-foot .note{margin:0;font-size:12px;line-height:1.55}\n.memo-foot .btn{flex:none;white-space:nowrap}\n.bin li .ri.ok{color:var(--ok)}\n.bin li .ri.ng{color:var(--bad)}\n.ic{border:none;background:none;cursor:pointer;padding:2px 4px;color:var(--muted);font-size:13px;line-height:1}\n.ic:hover{color:var(--ink)}\n.ic.on{color:var(--cta);font-weight:700}\n.ic:disabled{opacity:.3;cursor:default}\n.tag{font-size:10px;padding:1px 6px;border-radius:8px;background:var(--accent-soft);color:var(--accent)}\n.tag.on{background:var(--cta);color:var(--cta-ink)}\nlabel.f{display:block;font-size:12px;color:var(--muted);margin:8px 0 3px}\n.in,textarea.in,select.in{width:100%;border:1px solid var(--line);border-radius:6px;padding:6px 8px;background:var(--panel)}\ntextarea.in{resize:vertical;min-height:60px}\n.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}\n.grid3{display:grid;grid-template-columns:1.25fr 1.1fr .75fr;gap:0 8px}\n.go{width:100%;padding:13px;font-size:16px;margin-top:10px}\n.chk{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted);margin-top:8px;cursor:pointer}\n.status{margin-top:10px;font-size:12px;border-radius:8px;padding:10px 12px;background:var(--accent-soft);display:none}\n.status.show{display:block}\n.status ol{margin:4px 0 0;padding-left:18px}\n.status li.done{color:var(--ok)}\n.status li.run{font-weight:700}\n.status li.err{color:var(--bad)}\n.status li.skip{color:var(--muted)}\ndetails.sec{border:1px solid var(--line);border-radius:8px;margin-bottom:8px;background:var(--panel)}\ndetails.sec>summary{cursor:pointer;padding:9px 12px;font-weight:700;font-size:13px;list-style:none;display:flex;justify-content:space-between;gap:8px}\ndetails.sec>summary::-webkit-details-marker{display:none}\ndetails.sec>summary::after{content:\"＋\";color:var(--muted)}\ndetails.sec[open]>summary::after{content:\"－\"}\ndetails.sec .body{padding:2px 12px 12px}\n.fld.unc .in{border-color:var(--warn);background:var(--warn-soft)}\n.fld .hint{font-size:11px;color:var(--muted);margin-top:3px;line-height:1.45}\n.fld.unc .hint{color:var(--warn)}\n.chip{display:inline-block;font-size:10px;padding:1px 6px;border-radius:9px;margin-left:6px;vertical-align:1px;background:var(--accent-soft);color:var(--accent)}\n.chip.ai{background:var(--warn-soft);color:var(--warn)}\n.chip.web{background:var(--ok-soft);color:var(--ok)}\n.chip.doc{background:#e8eefc;color:#2a4a9b}\n.ex-row{display:grid;grid-template-columns:minmax(90px,34%) 1fr auto;gap:6px;align-items:center;margin-top:6px}\n.ex-row .hint{grid-column:1/-1}\n.bin li .dk{font-size:15px;line-height:1}\n.drop-more{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 4px}\n.drop-more .note{font-size:11px}\n.ver{font-size:10.5px;color:var(--muted);margin-left:6px;white-space:nowrap}\n.linkbox{display:flex;gap:6px;margin-top:8px}\n.linkbox input{flex:1;min-width:0;font-size:12px}\n#pasteBox .mbox{max-width:640px}\n#pasteBox .pg-body textarea{width:100%;min-height:220px}\n.legend{font-size:11px;color:var(--muted);margin:4px 0 10px}\n.note{font-size:12px;color:var(--muted)}\n.intern{font-size:12px;background:var(--accent-soft);border-radius:6px;padding:8px 10px;white-space:pre-wrap}\n.qcard{border:1px solid var(--warn);background:var(--warn-soft);border-radius:8px;padding:10px 12px;margin-bottom:10px}\n.qcard h3{margin:0 0 6px;font-size:13px}\n.q{border-top:1px dashed var(--line);padding:8px 0 4px}\n.q:first-of-type{border-top:none}\n.q p{margin:0 0 6px;font-size:13px}\n.q .opts{display:flex;flex-wrap:wrap;gap:6px}\n.q .row{display:flex;gap:6px;margin-top:6px}\n.q .row input{flex:1}\n.facts{font-size:12px}\n.facts table{width:100%;border-collapse:collapse;margin:4px 0 8px}\n.facts td,.facts th{border-bottom:1px solid var(--line);padding:3px 4px;text-align:left;vertical-align:top}\n.facts th{color:var(--muted);font-weight:500;white-space:nowrap;width:1%}\n.facts td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}\n.toolbar{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;margin-bottom:14px}\n.toolbar .note{flex:1;text-align:right}\n.banner{background:var(--warn-soft);color:var(--ink);border:1px solid var(--warn);border-radius:8px;padding:8px 12px;font-size:12px;margin-bottom:14px}\n.banner.bad{background:var(--bad-soft);border-color:var(--bad)}\n.pages{display:flex;flex-direction:column;align-items:center;gap:26px}\n.pg-wrap{position:relative}\n.pg-tag{position:absolute;left:-2px;top:-20px;font-size:11px;color:var(--muted)}\n.pg-scale{transform-origin:top left}\n.pg-box{box-shadow:0 2px 14px rgba(0,0,0,.18);background:#fff}\n.toggles{display:flex;flex-direction:column;gap:4px;font-size:13px}\n.toggles label{display:flex;gap:6px;align-items:center;cursor:pointer}\n.toggles select{font-size:12px;padding:2px 4px;border:1px solid var(--line);border-radius:4px;background:var(--panel)}\n.toast{position:fixed;right:20px;bottom:20px;background:var(--ink);color:var(--panel);padding:10px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;pointer-events:none;max-width:440px;z-index:40}\n.toast.show{opacity:1;transform:none}\n.busy{position:fixed;inset:0;background:var(--bg);z-index:30;display:none;place-items:center;text-align:center}\n.busy.show{display:grid}\n.busy b{display:block;font-size:18px;margin-bottom:6px}\n.busy span{color:var(--muted)}\n/* 計測モーダル */\n.modal{position:fixed;inset:0;background:rgba(10,14,20,.55);z-index:35;display:none;align-items:center;justify-content:center;padding:16px}\n.modal.show{display:flex}\n.pg-guide{max-width:620px;width:100%}\n.pg-guide .mtop{display:flex;align-items:center;justify-content:space-between;gap:10px}\n.pg-body{padding:6px 18px 18px;line-height:1.75;font-size:14px}\n.pg-body ul{margin:8px 0 10px;padding-left:20px}\n.pg-body li{margin:6px 0}\n.pcbadge{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:999px;background:#e8f0fb;color:#1f3a5f;font:700 11px/1.6 var(--f-body, sans-serif);letter-spacing:.04em;vertical-align:middle}\n#aiSet[hidden]{display:none!important}\n#aiSet .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}\n#aiKeyState{font-weight:700;font-size:12.5px;margin:2px 0 6px}\n#coDist[hidden],#coLinkBox[hidden]{display:none!important}\n#coDist{margin-top:14px;padding-top:12px;border-top:1px dashed var(--line)}\n.dist-h{font-size:13.5px;margin:0 0 2px}\n#printArea{display:none}\n@media print{\n  @page{size:A4 portrait;margin:0}\n  html,body{background:#fff!important;margin:0!important;padding:0!important}\n  body>*:not(#printArea){display:none!important}\n  #printArea{display:block!important}\n  #printArea .pp{width:210mm;height:296mm;overflow:hidden;break-after:page;page-break-after:always;break-inside:avoid}\n  #printArea .pp:last-child{break-after:auto;page-break-after:auto}\n  #printArea .pp img{width:100%;height:100%;object-fit:contain;display:block}\n}\n.mbox{background:var(--panel);border-radius:10px;width:min(1100px,100%);max-height:100%;display:flex;flex-direction:column;overflow:hidden}\n.mtop,.mbot{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--line);font-size:13px}\n.mbot{border-bottom:none;border-top:1px solid var(--line)}\n.mtop b{font-size:15px}\n.mtop input,.mbot input,.mtop select{width:80px;border:1px solid var(--line);border-radius:4px;padding:3px 6px;background:var(--panel)}\n.mtop select{width:auto;max-width:260px}\n.mcv{overflow:auto;flex:1;min-height:200px;background:#f4f4f4}\n.mcv canvas{display:block;cursor:crosshair}\n.mres{font-weight:700;font-size:15px;color:var(--cta)}\n@media (max-width:900px){.wrap{grid-template-columns:1fr}.side{position:static;max-height:none;border-right:none}}\n@media (prefers-reduced-motion:reduce){*{transition:none!important}}\n\n/* ===== 印刷シート（常に白い紙） ===== */\n.sheet{width:794px;height:1123px;background:#fff;color:#111;position:relative;overflow:hidden;font-family:\"Noto Sans JP\",sans-serif;--fs:11.2px;font-size:var(--fs)}\n.sheet.land{width:1123px;height:794px}\n.s1{padding:28px 34px 24px;display:flex;flex-direction:column;gap:7px}\n.catch{border:1.5px solid #1f3a5f;background:#eef4fb;padding:8px 12px 9px;line-height:1.55;position:relative}\n.catch::before{content:\"\";position:absolute;inset:2px;border:1px solid #c9d8ea;pointer-events:none}\n.catch .t{font-weight:900;color:#1f3a5f;font-size:calc(var(--fs) * 1.36);text-align:center}\n.catch .l{font-weight:500;font-size:calc(var(--fs) * 1.06);text-align:center}\n.pts{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px;margin-top:7px;padding-top:7px;border-top:1px dashed #9db3cf;position:relative}\n.pt{display:flex;gap:6px;align-items:flex-start;line-height:1.45;font-size:calc(var(--fs) * .93)}\n.ptnote{font-size:calc(var(--fs) * .66);color:#445;text-align:right;margin-top:3px;line-height:1.25}\n.rs-web{margin:4px 0 8px;padding-left:18px}.rs-web li{margin:2px 0}\n.pt b{flex:none;background:#1f3a5f;color:#fff;font-size:calc(var(--fs) * .78);padding:1px 6px;border-radius:2px;margin-top:2px;letter-spacing:.04em;min-width:52px;text-align:center}\n.s-title{text-align:center;font-family:\"Noto Serif JP\",serif;font-weight:800;font-size:calc(var(--fs) * 1.8);letter-spacing:.5em;margin:0 0 -1px;padding-left:.5em}\ntable.gai{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed;border:1.6px solid #111}\ntable.gai td{border:0;border-right:.8px solid #333;border-bottom:.8px solid #333;padding:2px 6px;vertical-align:middle;line-height:1.38;height:calc(var(--fs) * 1.8)}\ntable.gai td.cat{width:76px;text-align:center;font-weight:700;background:#1f3a5f;color:#fff;letter-spacing:.3em;padding-left:.3em;border-bottom-color:#6d84a3}\ntable.gai td.sub{width:92px;text-align:center;background:#f2f5f9;color:#222;font-weight:500;letter-spacing:.12em}\ntable.gai td.sub2{text-align:center;background:#f2f5f9;letter-spacing:.12em}\ntable.gai td.sub.exl{letter-spacing:0;font-size:.9em;line-height:1.25}\ntable.gai td.v{font-weight:500}\ntable.gai td.c{text-align:center;font-weight:500}\ntable.gai td.name{font-size:calc(var(--fs) * 1.45);font-weight:700;letter-spacing:.04em}\ntable.gai td.price{font-size:calc(var(--fs) * 1.6);font-weight:900;text-align:center;letter-spacing:.12em;color:#c2410c}\n.cn{display:inline-block;width:1.15em;text-align:left}\n.ar{display:flex;align-items:baseline;gap:4px;justify-content:center;font-variant-numeric:tabular-nums}\n.ar .k{font-weight:700;min-width:72px;text-align:right}\n.ar .t{color:#333}\n.tr-row{display:grid;grid-template-columns:1.25fr 1fr .55fr;gap:6px}\n.tr-row span:nth-child(3){text-align:right;font-weight:700}\n.rmk{display:flex;flex:1;min-height:56px;border:1.6px solid #111;border-top-width:0;margin-top:-7px}\n.rmk .cat{width:76px;flex:none;display:flex;align-items:center;justify-content:center;background:#1f3a5f;color:#fff;font-weight:700;letter-spacing:.3em;padding-left:.3em}\n.rmk .body{padding:7px 12px;line-height:1.65;white-space:pre-wrap;flex:1;font-weight:500}\n.foot{display:grid;grid-template-columns:1fr 1.15fr;border:1.6px solid #111;margin-top:4px}\n.foot .a{padding:7px 12px;border-right:1px solid #111;display:flex;flex-direction:column;justify-content:space-between;gap:3px}\n.foot .a .lic{font-size:calc(var(--fs) * .92)}\n.foot .a .assoc{font-size:calc(var(--fs) * .78);color:#333;white-space:pre-wrap;line-height:1.45}\n.foot .a .co{font-size:calc(var(--fs) * 1.55);font-weight:900;letter-spacing:.08em}\n.foot .a .co .br{font-size:.66em;margin-left:.6em;letter-spacing:.12em}\n.foot .a .lixil{display:inline-block;background:#e2580e;color:#fff;font-size:calc(var(--fs) * .72);font-weight:700;padding:1px 6px;letter-spacing:.06em;align-self:flex-start}\n.foot .b{padding:6px 10px 6px 12px;display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center}\n.foot .b .tel{color:#c2410c;font-weight:900;font-size:calc(var(--fs) * 1.6);letter-spacing:.06em;line-height:1.2}\n.foot .b .ln{font-size:calc(var(--fs) * .88);line-height:1.5}\n.foot .b .qr{text-align:center;font-size:calc(var(--fs) * .72)}\n.foot .b .qr img{width:66px;height:66px;display:block;image-rendering:pixelated}\n.hl .unc{background:#fff0c2;box-shadow:inset 0 -2px 0 #e0a52b}\n.sheet.photo{background:#111}\n.sheet .bgimg{position:absolute;inset:0;background-size:cover;background-position:center}\n.sheet.mapp,.sheet.ph{display:flex;flex-direction:column;padding:26px 30px 22px}\n.mhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;border-bottom:2px solid #1f3a5f;padding-bottom:5px;margin-bottom:12px}\n.mhead b{font-size:20px;color:#1f3a5f;letter-spacing:.2em;white-space:nowrap}\n.mhead span{font-size:11px;color:#555;text-align:right}\n.mbody{flex:1;display:flex;align-items:center;justify-content:center;min-height:0}\n.mbody img{max-width:100%;max-height:100%;display:block}\n.mfoot{font-size:10px;color:#666;text-align:right;margin-top:8px}\n.phbox{flex:1;display:grid;gap:8px;min-height:0}\n.phc{position:relative;background-size:cover;background-position:center;background-color:#e9ecef;min-height:0}\n.phc span{position:absolute;left:0;bottom:0;background:rgba(17,24,39,.74);color:#fff;font-size:11px;padding:3px 9px;letter-spacing:.04em;max-width:100%}\n.phbox.L5{grid-template-columns:1fr 1fr;grid-template-rows:1.6fr 1fr 1fr}\n.phbox.L5 .c0{grid-column:1/3}\n.phbox.P5{grid-template-columns:1.2fr 1fr;grid-template-rows:1fr 1fr .95fr}\n.phbox.P5 .c0{grid-row:1/3}\n.phbox.L4{grid-template-columns:1fr 1fr 1fr;grid-template-rows:1.7fr 1fr}\n.phbox.L4 .c0{grid-column:1/4}\n.phbox.P4{grid-template-columns:1.25fr 1fr;grid-template-rows:1fr 1fr 1fr}\n.phbox.P4 .c0{grid-row:1/4}\n.phbox.L3,.phbox.P3{grid-template-columns:1fr 1fr;grid-template-rows:1.6fr 1fr}\n.phbox.L3 .c0,.phbox.P3 .c0{grid-column:1/3}\n.phbox.L2,.phbox.P2{grid-template-columns:1fr;grid-template-rows:1.4fr 1fr}\n.phbox.L1,.phbox.P1{grid-template-columns:1fr;grid-template-rows:1fr}\n.phbox.G6{grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr 1fr}\n\u003c/style>\n\u003c/head>\n\u003cbody>\n\u003cheader class=\"top\">\n  \u003cdiv class=\"brand\">\u003cb>物件資料メーカー\u003c/b>\u003cspan>株式会社大央ハウジング｜登記簿・物件レポート・地図・写真から物件概要書を自動作成\u003c/span>\u003c/div>\n  \u003cspan class=\"aichip\" id=\"aiChip\" role=\"status\">AI：確認中…\u003c/span>\n  \u003cdiv class=\"sp\">\u003c/div>\n  \u003cbutton class=\"btn ghost\" id=\"btnNew\" type=\"button\">新しい物件を作る\u003c/button>\n  \u003cbutton class=\"btn ghost\" id=\"btnPdf\" type=\"button\">PDFで書き出す\u003c/button>\n  \u003cbutton class=\"btn primary\" id=\"btnPrint\" type=\"button\">🖨 印刷する\u003c/button>\n\u003c/header>\n\u003cdiv class=\"wrap\">\n  \u003caside class=\"side\">\n    \u003csection class=\"step\">\n      \u003ch2>\u003cspan class=\"n\">1\u003c/span>資料をまとめてドロップ\u003c/h2>\n      \u003cdiv class=\"drop\" id=\"drop\" tabindex=\"0\" role=\"button\" aria-label=\"ファイルを選択\">\n        \u003cstrong>登記簿・物件レポート・公図・地図・写真・その他の資料\u003c/strong>\n        \u003csmall>PDF・画像・Word・Excel・CSV・テキストを何件でも一度に。他社の販売図面やポータルの物件ページも読み取ります\u003c/small>\n        \u003cinput type=\"file\" id=\"file\" multiple accept=\".pdf,application/pdf,image/*,.docx,.docm,.xlsx,.xlsm,.pptx,.csv,.tsv,.txt,.md,.html,.htm,.eml,.json\" hidden>\n      \u003c/div>\n      \u003cdiv class=\"drop-more\">\u003cbutton class=\"btn sm\" id=\"btnPasteText\" type=\"button\">文章を貼り付けて読み込む\u003c/button>\u003cspan class=\"note\">画面写し（スクリーンショット）や文章は Ctrl+V（Macは⌘+V）でも入れられます\u003c/span>\u003c/div>\n      \u003cdiv id=\"bins\">\u003c/div>\n    \u003c/section>\n    \u003csection class=\"step\">\n      \u003ch2>\u003cspan class=\"n\">2\u003c/span>備考メモ（話すだけでOK）と自動作成\u003c/h2>\n      \u003cdiv class=\"memo-h\">\n        \u003clabel class=\"f\" for=\"memo\">備考メモ \u003cspan class=\"note\">（思いついた順でOK）\u003c/span>\u003c/label>\n        \u003cbutton class=\"btn sm mic\" id=\"btnMic\" type=\"button\" hidden aria-pressed=\"false\">🎤 話して入力\u003c/button>\n      \u003c/div>\n      \u003ctextarea class=\"in\" id=\"memo\" rows=\"5\" placeholder=\"例）えーと、この物件は借地権で、地代は年間30万円かかります。あと雨漏りの箇所がいくつかあって、旧耐震の建物です。現況は賃貸中で、引渡しはご相談で。\">\u003c/textarea>\n      \u003cdiv class=\"mic-live\" id=\"micLive\" aria-live=\"polite\">\u003c/div>\n      \u003cdiv class=\"memo-foot\">\n        \u003cp class=\"note\">「物件資料を自動作成」を押すと、AIが備考欄に箇条書きで整理します。借地権・現況などは概要の欄にも反映します。\u003cspan id=\"micKbd\" hidden>スマホ・タブレットでは、キーボードのマイク（音声入力）で話して入力できます。\u003c/span>\u003c/p>\n        \u003cbutton class=\"btn sm\" id=\"btnTidy\" type=\"button\">備考だけ整理する\u003c/button>\n      \u003c/div>\n      \u003clabel class=\"f\" for=\"memoPrice\">売出価格（空欄ならレポートの想定価格）\u003c/label>\u003cinput class=\"in\" id=\"memoPrice\" placeholder=\"例）7億5,000万円\">\n      \u003cdiv class=\"grid2\">\n        \u003cdiv>\u003clabel class=\"f\" for=\"memoOffice\">帯（店舗）\u003c/label>\u003cselect class=\"in\" id=\"memoOffice\">\u003c/select>\u003c/div>\n        \u003cdiv>\u003clabel class=\"f\" for=\"memoTanto\">担当者 \u003cspan class=\"note\">（手入力できます）\u003c/span>\u003c/label>\u003cinput class=\"in\" id=\"memoTanto\" list=\"tantoList\" autocomplete=\"off\" placeholder=\"例）山田太郎 090-1234-5678\">\u003cdatalist id=\"tantoList\">\u003c/datalist>\u003c/div>\n      \u003c/div>\n      \u003clabel class=\"chk\">\u003cinput type=\"checkbox\" id=\"hiAcc\" checked> 高精度モード（時間はかかりますが、より慎重に読み取ります）\u003c/label>\n      \u003clabel class=\"chk\">\u003cinput type=\"checkbox\" id=\"webOn\" checked> 周辺環境とネットの情報を調べて、アピールポイントに使う \u003cspan class=\"note\" id=\"webOnNote\">（周辺の施設・徒歩の道のり・標高を地図で調べます。無料）\u003c/span>\u003c/label>\n      \u003cbutton class=\"btn primary go\" id=\"btnGen\" type=\"button\">物件資料を自動作成\u003c/button>\n      \u003cdiv class=\"status\" id=\"status\" aria-live=\"polite\">\u003c/div>\n      \u003cdetails class=\"sec\" style=\"margin-top:12px\" id=\"webSec\">\n        \u003csummary>ネットの情報で裏付ける（任意）\u003c/summary>\n        \u003cdiv class=\"body\">\n          \u003cp class=\"note\" id=\"webNote\" style=\"margin:6px 0 8px\">この表示のAIはインターネットを直接検索できません。ネットで裏付けたいときは、指示文をコピーして Claude に貼り付け、返ってきた回答をここへ貼り付けてください。キャッチコピー・アピールポイント・交通・学校区に反映します。\u003c/p>\n          \u003cdiv style=\"display:flex;gap:8px;flex-wrap:wrap;align-items:center\">\u003cbutton class=\"btn sm\" id=\"btnCopyPrompt\" type=\"button\">調査の指示文をコピー\u003c/button>\u003ca href=\"https://claude.ai/new\" target=\"_blank\" rel=\"noopener\" class=\"note\">Claude を開く ↗\u003c/a>\u003c/div>\n          \u003ctextarea class=\"in\" id=\"promptBox\" rows=\"4\" style=\"margin-top:8px;display:none\" readonly>\u003c/textarea>\n          \u003ctextarea class=\"in\" id=\"webPaste\" rows=\"4\" style=\"margin-top:8px\" placeholder=\"Claude の回答をここに貼り付け\">\u003c/textarea>\n          \u003cbutton class=\"btn sm\" id=\"btnImport\" type=\"button\" style=\"margin-top:6px\">回答を取り込む\u003c/button>\n        \u003c/div>\n      \u003c/details>\n      \u003cdetails class=\"sec\" id=\"aiSet\" hidden>\n        \u003csummary>AIの設定（パソコン版）\u003c/summary>\n        \u003cdiv class=\"body\">\n          \u003cp class=\"note\" style=\"margin:6px 0 8px\">AI（物件レポート・公図・地図・その他の資料の読み取り、資料の判別、写真選び、アピールポイントの作成など）を使うには、Anthropic社のAPIキーが必要です。利用料は使った分だけで、標準の高性能モデル（Claude Opus 5.5）では物件資料1件あたり約50円が目安です。キーはこのパソコンのブラウザの中にだけ保存され、AIに読み取りを頼むときだけAnthropic社へ送られます。共用のパソコンでは、使い終わったら「キーを消す」を押してください。\u003c/p>\n          \u003cdiv id=\"aiKeyState\">APIキー：未設定\u003c/div>\n          \u003clabel class=\"f\" for=\"aiKey\">APIキー\u003c/label>\u003cinput class=\"in\" id=\"aiKey\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"sk-ant-…\">\n          \u003clabel class=\"f\" for=\"aiModel\">AIのモデル\u003c/label>\n          \u003cselect class=\"in\" id=\"aiModel\">\n            \u003coption value=\"\">おすすめ：Claude Opus 5.5（高性能・1件あたり約50円）\u003c/option>\n            \u003coption value=\"claude-sonnet-5-5\">Claude Sonnet 5.5（標準・約半額）\u003c/option>\n            \u003coption value=\"claude-haiku-5-5\">Claude Haiku 5.5（速い・とても安い・精度は下がる）\u003c/option>\n          \u003c/select>\n          \u003cdiv class=\"row\">\u003cbutton class=\"btn sm primary\" id=\"aiSave\" type=\"button\">保存してAIを使う\u003c/button>\u003cbutton class=\"btn sm\" id=\"aiClear\" type=\"button\">キーを消す\u003c/button>\u003c/div>\n          \u003cp class=\"note\" style=\"margin-top:8px\">APIキーは Anthropic のコンソール（platform.claude.com）で発行できます。\u003c/p>\n          \u003cdiv id=\"coDist\" hidden>\n            \u003ch3 class=\"dist-h\">社員に配るリンク・ファイル（AI付き）\u003c/h3>\n            \u003cp class=\"note\" style=\"margin:4px 0 8px\">\u003cb>社員用リンク\u003c/b>：開くだけで、claude.ai のアカウントもAPIキーの入力もなしにAIまで使えるWeb版のリンクです（スマホでも使えます）。\u003cb>社員用ファイル\u003c/b>：同じことができる「物件資料メーカー_社内用.html」です（店舗・担当者の一覧も入ります）。\u003cb>どちらも社外の人には渡さないでください\u003c/b>。リンクやファイルの中のキーは読みにくくしてありますが、完全には隠せません。漏れたときは、Anthropicのコンソールでキーを無効にして作り直してください。\u003c/p>\n            \u003clabel class=\"f\" for=\"coKey\">社員用のAPIキー \u003cspan class=\"note\">（空欄ならこのパソコンのキー。社員用に別のキーを発行するのがおすすめ）\u003c/span>\u003c/label>\n            \u003cinput class=\"in\" id=\"coKey\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"空欄ならこのパソコンのキーを使います\">\n            \u003cdiv class=\"row\">\u003cbutton class=\"btn sm primary\" id=\"coLink\" type=\"button\">社員用のリンクを作る\u003c/button>\u003cbutton class=\"btn sm\" id=\"coMake\" type=\"button\">社員用のファイルを作る\u003c/button>\u003c/div>\n            \u003cdiv class=\"linkbox\" id=\"coLinkBox\" hidden>\u003cinput class=\"in\" id=\"coLinkOut\" readonly aria-label=\"社員用リンク\">\u003cbutton class=\"btn sm\" id=\"coLinkCopy\" type=\"button\">コピー\u003c/button>\u003c/div>\n          \u003c/div>\n        \u003c/div>\n      \u003c/details>\n    \u003c/section>\n    \u003csection class=\"step\">\n      \u003ch2>\u003cspan class=\"n\">3\u003c/span>内容の確認・修正\u003c/h2>\n      \u003cdiv class=\"legend\">黄色の項目は推定です。確認した値に書き換えるとすぐプレビューに反映され、黄色が消えます。\u003c/div>\n      \u003cdiv id=\"qbox\">\u003c/div>\n      \u003cdiv id=\"form\">\u003c/div>\n    \u003c/section>\n  \u003c/aside>\n  \u003cmain class=\"stage\">\n    \u003cdiv class=\"toolbar\">\n      \u003cdiv class=\"toggles\">\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgPts\" checked> アピールポイントを載せる\u003c/label>\n        \u003clabel>写真ページ \u003cselect id=\"tgPhoto\">\u003coption value=\"5\">5枚レイアウト\u003c/option>\u003coption value=\"1\">外観1枚（全面）\u003c/option>\u003coption value=\"0\">入れない\u003c/option>\u003c/select>\u003c/label>\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgCap\" checked> 写真に説明を入れる\u003c/label>\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgMapHead\" checked> 地図ページに見出しを付ける\u003c/label>\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgEnhance\" checked> 写真を明るく補正する\u003c/label>\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgHl\" checked> 要確認の項目をプレビューで強調（PDFには出ません）\u003c/label>\n      \u003c/div>\n      \u003cdiv class=\"note\" id=\"pageCount\">\u003c/div>\n    \u003c/div>\n    \u003cdiv class=\"banner\" id=\"sampleBanner\">いま表示しているのは見本（前島三丁目一棟ビル）です。「新しい物件を作る」を押してから資料を入れてください。\u003c/div>\n    \u003cdiv class=\"banner bad\" id=\"aiBanner\" style=\"display:none\">\u003c/div>\n    \u003cdiv class=\"banner bad\" id=\"errBanner\" style=\"display:none\" role=\"alert\">\u003c/div>\n    \u003cdetails class=\"order\" id=\"orderBox\" open>\n      \u003csummary>\u003cb>資料の順番（PDFの並び）\u003c/b>\u003cspan class=\"note\" id=\"orderMode\">\u003c/span>\u003c/summary>\n      \u003cdiv class=\"order-body\">\n        \u003cp class=\"note\">行をドラッグするか ▲▼ で入れ替えられます。✕ で外した資料はPDFに入りません（「戻す」で元に戻せます）。資料の種類もここで直せます。\u003c/p>\n        \u003col class=\"order-list\" id=\"orderList\">\u003c/ol>\n        \u003cbutton class=\"btn sm\" id=\"orderReset\" type=\"button\">標準の順番に戻す\u003c/button>\n      \u003c/div>\n    \u003c/details>\n    \u003cdiv class=\"pages\" id=\"pages\">\u003c/div>\n  \u003c/main>\n\u003c/div>\n\u003cdiv class=\"modal\" id=\"printGuide\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"pgTitle\">\n  \u003cdiv class=\"mbox pg-guide\">\n    \u003cdiv class=\"mtop\">\u003cb id=\"pgTitle\">印刷用のPDFを用意しました\u003c/b>\u003cspan class=\"sp\">\u003c/span>\u003cbutton class=\"btn sm\" id=\"pgClose\" type=\"button\">閉じる\u003c/button>\u003c/div>\n    \u003cdiv class=\"pg-body\" id=\"pgBody\">\n      \u003cp>保存したPDFを開いて、プリンター（コピー機）を選んで印刷してください。\u003c/p>\n      \u003cul>\n        \u003cli>\u003cb>パソコン：\u003c/b>ダウンロードしたPDFを開き、\u003cb>Ctrl＋P\u003c/b>（Macは\u003cb>⌘＋P\u003c/b>）→ プリンターでコピー機を選んで「印刷」。用紙は\u003cb>A4\u003c/b>、倍率は\u003cb>「実際のサイズ」または「用紙に合わせる」\u003c/b>にしてください。\u003c/li>\n        \u003cli>\u003cb>iPhone・iPad：\u003c/b>表示された共有メニューの\u003cb>「プリント」\u003c/b>から、コピー機を選んで印刷できます（コピー機がAirPrintに対応している場合）。\u003c/li>\n      \u003c/ul>\n      \u003cp class=\"note\">このアプリはclaude.aiの安全な枠の中で動いているため、ページから直接プリンターの画面を開くことができません。そのため、印刷用のPDFを保存してから印刷する流れになっています。\u003c/p>\n    \u003c/div>\n  \u003c/div>\n\u003c/div>\n\u003cdiv class=\"modal\" id=\"measure\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"msTitle\">\n  \u003cdiv class=\"mbox\">\n    \u003cdiv class=\"mtop\">\n      \u003cb id=\"msTitle\">図面で測る\u003c/b>\n      \u003cselect id=\"msMap\" aria-label=\"図面\">\u003c/select>\n      \u003cspan id=\"msScaleWrap\">縮尺 1/\u003cinput id=\"msDen\" type=\"number\" min=\"50\" step=\"50\" value=\"500\" aria-label=\"縮尺の分母\">\u003c/span>\n      \u003cbutton class=\"btn sm\" id=\"msZoomOut\" type=\"button\" aria-label=\"縮小\">－\u003c/button>\n      \u003cbutton class=\"btn sm\" id=\"msZoomIn\" type=\"button\" aria-label=\"拡大\">＋\u003c/button>\n      \u003cspan class=\"note\" id=\"msInfo\">\u003c/span>\n      \u003cspan style=\"flex:1\">\u003c/span>\n      \u003cbutton class=\"btn sm\" id=\"msClose\" type=\"button\">閉じる\u003c/button>\n    \u003c/div>\n    \u003cdiv class=\"mcv\" id=\"msWrap\">\u003ccanvas id=\"msCanvas\">\u003c/canvas>\u003c/div>\n    \u003cdiv class=\"mbot\">\n      \u003cspan class=\"note\">2点をクリックすると距離を測ります。\u003c/span>\n      \u003cspan class=\"mres\" id=\"msRes\">—\u003c/span>\n      \u003cbutton class=\"btn sm\" id=\"msToFront\" type=\"button\" disabled>間口に入れる\u003c/button>\n      \u003cbutton class=\"btn sm\" id=\"msToRoad\" type=\"button\" disabled>道路幅員に入れる\u003c/button>\n      \u003cspan class=\"note\">｜縮尺が分からない図面は、縮尺バーなど長さの分かる2点を測って\u003c/span>\n      \u003cinput id=\"msLen\" type=\"number\" step=\"0.1\" placeholder=\"長さm\" aria-label=\"既知の長さ（メートル）\">\n      \u003cbutton class=\"btn sm\" id=\"msCalib\" type=\"button\" disabled>で校正\u003c/button>\n    \u003c/div>\n  \u003c/div>\n\u003c/div>\n\u003cdiv id=\"offscreen\" style=\"position:fixed;left:0;top:0;z-index:-10;pointer-events:none\" aria-hidden=\"true\">\u003c/div>\n\u003cdiv class=\"busy\" id=\"busy\">\u003cdiv>\u003cb>PDFを作成しています\u003c/b>\u003cspan>ページ数が多いと数十秒かかります\u003c/span>\u003c/div>\u003c/div>\n\u003cdiv class=\"modal\" id=\"pasteBox\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"pbTitle\">\n  \u003cdiv class=\"mbox pg-guide\">\n    \u003cdiv class=\"mtop\">\u003cb id=\"pbTitle\">文章を貼り付けて読み込む\u003c/b>\u003cspan class=\"sp\">\u003c/span>\u003cbutton class=\"btn sm\" id=\"pbClose\" type=\"button\">閉じる\u003c/button>\u003c/div>\n    \u003cdiv class=\"pg-body\">\n      \u003cp class=\"note\" style=\"margin:0 0 8px\">グーホーム・うちなーらいふなどの物件ページや、他社から届いたメール・資料の文章を貼り付けてください。ページを開いて Ctrl+A（すべて選ぶ）→ Ctrl+C（コピー）→ ここに Ctrl+V で入ります。写真は画面写しで入れてください。\u003c/p>\n      \u003clabel class=\"f\" for=\"pbName\">資料の名前（任意）\u003c/label>\u003cinput class=\"in\" id=\"pbName\" placeholder=\"例）グーホームの物件ページ\">\n      \u003clabel class=\"f\" for=\"pbText\">文章\u003c/label>\u003ctextarea class=\"in\" id=\"pbText\" placeholder=\"ここに貼り付け\">\u003c/textarea>\n      \u003cdiv style=\"display:flex;gap:8px;margin-top:10px\">\u003cbutton class=\"btn primary\" id=\"pbOk\" type=\"button\">読み込む\u003c/button>\u003c/div>\n    \u003c/div>\n  \u003c/div>\n\u003c/div>\n\u003cdiv class=\"toast\" id=\"toast\" role=\"status\">\u003c/div>\n\u003cdiv id=\"printArea\" aria-hidden=\"true\">\u003c/div>\n@@APP_SCRIPTS@@\n\u003c/body>\n\u003c/html>\n";</script>
+<script data-app="shell">window.__SHELL="\u003c!DOCTYPE html>\n\u003chtml lang=\"ja\">\n\u003chead>\n\u003cmeta charset=\"utf-8\">\n\u003cmeta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\u003cmeta name=\"robots\" content=\"noindex,nofollow\">\n\u003ctitle>大央ハウジング 物件資料メーカー\u003c/title>\n\u003clink rel=\"preconnect\" href=\"https://fonts.googleapis.com\">\n\u003clink rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin>\n\u003clink href=\"https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700;900&family=Noto+Serif+JP:wght@600;800&display=swap\" rel=\"stylesheet\">\n\u003cstyle>\n/* Layout: left = 資料投入・確認 / right = A4プレビュー（印刷物そのもの） */\n:root{\n  --bg:#eef1f4; --panel:#ffffff; --ink:#1b2430; --muted:#5d6977; --line:#d6dde4;\n  --accent:#1f3a5f; --accent-soft:#e3eaf3; --cta:#e2580e; --cta-ink:#fff;\n  --warn:#b7791f; --warn-soft:#fdf3dd; --ok:#2f7d4f; --ok-soft:#e2f2e8; --bad:#b42318; --bad-soft:#fde8e6;\n  --f-body:\"Noto Sans JP\",\"Hiragino Sans\",\"Yu Gothic\",sans-serif;\n  --f-display:\"Noto Serif JP\",\"Hiragino Mincho ProN\",\"Yu Mincho\",serif;\n  color-scheme:light;\n}\n@media (prefers-color-scheme: dark){\n  :root:not([data-theme=\"light\"]){\n    --bg:#12171d; --panel:#1b222b; --ink:#e7ecf1; --muted:#9aa7b4; --line:#2e3844;\n    --accent:#8db4e2; --accent-soft:#223246; --cta:#f07a35; --cta-ink:#1a0f08;\n    --warn:#e8b45a; --warn-soft:#3a2f1a; --ok:#6fcf97; --ok-soft:#1d3427; --bad:#f19a8f; --bad-soft:#3b1f1c; color-scheme:dark;\n  }\n}\n:root[data-theme=\"dark\"]{\n  --bg:#12171d; --panel:#1b222b; --ink:#e7ecf1; --muted:#9aa7b4; --line:#2e3844;\n  --accent:#8db4e2; --accent-soft:#223246; --cta:#f07a35; --cta-ink:#1a0f08;\n  --warn:#e8b45a; --warn-soft:#3a2f1a; --ok:#6fcf97; --ok-soft:#1d3427; --bad:#f19a8f; --bad-soft:#3b1f1c; color-scheme:dark;\n}\n*{box-sizing:border-box}\nhtml,body{height:100%;margin:0}\nbody{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:14px;line-height:1.55}\nbutton,input,select,textarea{font:inherit;color:inherit}\n:focus-visible{outline:2px solid var(--cta);outline-offset:2px}\na{color:var(--accent)}\n.top{display:flex;align-items:center;gap:14px;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;flex-wrap:wrap}\n.brand{display:flex;flex-direction:column;line-height:1.25}\n.brand b{font-family:var(--f-display);font-size:18px;letter-spacing:.04em}\n.brand span{font-size:11px;color:var(--muted)}\n.top .sp{flex:1}\n.aichip{font-size:12px;padding:4px 10px;border-radius:12px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}\n.aichip.full{background:var(--ok-soft);color:var(--ok)}\n.aichip.text,.aichip.none{background:var(--bad-soft);color:var(--bad)}\n.btn{border:1px solid var(--line);background:var(--panel);border-radius:6px;padding:8px 14px;cursor:pointer;font-weight:500;white-space:nowrap}\n.btn:hover{border-color:var(--accent)}\n.btn.primary{background:var(--cta);border-color:var(--cta);color:var(--cta-ink);font-weight:700}\n.btn.primary:hover{filter:brightness(1.06)}\n.btn.ghost{background:transparent}\n.btn:disabled{opacity:.5;cursor:not-allowed}\n.btn.sm{padding:4px 9px;font-size:12px}\n.wrap{display:grid;grid-template-columns:minmax(370px,460px) 1fr;min-height:calc(100% - 60px)}\n.side{background:var(--panel);border-right:1px solid var(--line);padding:18px 18px 60px;overflow:auto;max-height:calc(100vh - 60px);position:sticky;top:60px}\n.stage{padding:24px;overflow:auto;min-width:0}\n.step{margin-bottom:22px}\n.step h2{font-size:13px;letter-spacing:.06em;color:var(--accent);margin:0 0 8px;display:flex;align-items:center;gap:8px}\n.step h2 .n{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--accent);color:var(--panel);font-size:11px}\n.drop{border:2px dashed var(--line);border-radius:10px;padding:18px;text-align:center;cursor:pointer;transition:border-color .15s, background .15s}\n.drop:hover,.drop.over{border-color:var(--cta);background:var(--accent-soft)}\n.drop strong{display:block;font-size:15px}\n.drop small{color:var(--muted)}\n.bin{margin-top:12px;border:1px solid var(--line);border-radius:8px;overflow:hidden}\n.bin-h{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;background:var(--accent-soft);font-size:12px;font-weight:700}\n.bin-h em{font-style:normal;font-weight:500;color:var(--muted)}\n.bin ul{list-style:none;margin:0;padding:0}\n.bin li{display:flex;align-items:center;gap:6px;padding:6px 10px;border-top:1px solid var(--line);font-size:12px;flex-wrap:wrap}\n.bin li .nm{flex:1;min-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.bin li img{width:44px;height:32px;object-fit:cover;border-radius:3px;border:1px solid var(--line)}\n.bin li select,.bin li input[type=text]{font-size:12px;padding:2px 4px;border:1px solid var(--line);border-radius:4px;background:var(--panel)}\n.bin li input.cap{flex-basis:100%;margin-left:50px}\n.bin .empty{padding:8px 10px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}\n.bin li .ri{flex-basis:100%;font-size:11px;line-height:1.45;padding-left:2px}\n.bin li .pgsel{width:58px;padding:2px 5px;font-size:11px;border:1px solid var(--line);border-radius:4px}\n.sheet .wavg{font-size:.86em;font-weight:500;color:#333}\n.sheet.docp{display:flex;align-items:center;justify-content:center;padding:22px;background:#fff}\n.sheet.docp img{max-width:100%;max-height:100%;object-fit:contain;box-shadow:0 0 0 1px #d6d6d6}\n.sheet.docp .docload{color:#888;font-size:18px}\n.sheet.docp .docbadge{position:absolute;right:18px;bottom:16px;background:rgba(31,58,95,.93);color:#fff;font-size:17px;line-height:1.45;padding:8px 14px;border-radius:6px;text-align:right}\n.sheet.docp .docbadge small{font-size:13px;opacity:.9}\n.order{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin:0 0 14px}\n.order>summary{cursor:pointer;padding:10px 14px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;list-style:none}\n.order>summary::-webkit-details-marker{display:none}\n.order>summary::before{content:\"▸\";color:var(--muted)}\n.order[open]>summary::before{content:\"▾\"}\n.order-body{padding:0 14px 12px}\n.order-body>.note{margin:0 0 6px}\n.order-list{list-style:none;margin:0 0 10px;padding:0;border:1px solid var(--line);border-radius:8px;overflow:hidden}\n.order-list li{display:flex;align-items:center;gap:8px;padding:6px 8px;border-top:1px solid var(--line);background:var(--panel);font-size:13px}\n.order-list li:first-child{border-top:0}\n.order-list li .grip{width:16px;flex:none;color:var(--muted);cursor:grab;user-select:none;text-align:center;letter-spacing:-2px}\n.order-list li .no{min-width:48px;flex:none;font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}\n.order-list li img,.order-list li .ph0{width:42px;height:32px;flex:none;object-fit:cover;border:1px solid var(--line);border-radius:3px;background:var(--bg);display:inline-grid;place-items:center;font-size:16px}\n.order-list li .tt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.order-list li select{font-size:12px;max-width:112px;padding:2px 4px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--ink)}\n.order-list li .kind{font-size:12px;color:var(--muted);min-width:56px;text-align:center}\n.order-list li.fixed{background:var(--bg)}\n.order-list li.fixed .grip{cursor:default}\n.order-list li.off{opacity:.6}\n.order-list li.sep{background:var(--bg);color:var(--muted);font-size:12px;padding:5px 10px}\n.order-list li.dragging{opacity:.4}\n.order-list li.drop-before{box-shadow:inset 0 3px 0 var(--cta)}\n.order-list li.drop-after{box-shadow:inset 0 -3px 0 var(--cta)}\n.memo-h{display:flex;align-items:flex-end;justify-content:space-between;gap:8px;margin-bottom:4px}\n.memo-h label.f{margin:0}\n.memo-h .note{font-weight:400;margin-left:4px}\n.btn.mic{flex:none;white-space:nowrap}\n.btn.mic.rec{background:#fee2e2;border-color:#ef4444;color:#b91c1c}\n.mic-live{font-size:12px;color:var(--muted);line-height:1.5}\n.mic-live:not(:empty){padding:4px 2px 0}\n.memo-foot{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin:6px 0 10px}\n.memo-foot .note{margin:0;font-size:12px;line-height:1.55}\n.memo-foot .btn{flex:none;white-space:nowrap}\n.bin li .ri.ok{color:var(--ok)}\n.bin li .ri.ng{color:var(--bad)}\n.ic{border:none;background:none;cursor:pointer;padding:2px 4px;color:var(--muted);font-size:13px;line-height:1}\n.ic:hover{color:var(--ink)}\n.ic.on{color:var(--cta);font-weight:700}\n.ic:disabled{opacity:.3;cursor:default}\n.tag{font-size:10px;padding:1px 6px;border-radius:8px;background:var(--accent-soft);color:var(--accent)}\n.tag.on{background:var(--cta);color:var(--cta-ink)}\nlabel.f{display:block;font-size:12px;color:var(--muted);margin:8px 0 3px}\n.in,textarea.in,select.in{width:100%;border:1px solid var(--line);border-radius:6px;padding:6px 8px;background:var(--panel)}\ntextarea.in{resize:vertical;min-height:60px}\n.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}\n.grid3{display:grid;grid-template-columns:1.25fr 1.1fr .75fr;gap:0 8px}\n.go{width:100%;padding:13px;font-size:16px;margin-top:10px}\n.chk{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted);margin-top:8px;cursor:pointer}\n.status{margin-top:10px;font-size:12px;border-radius:8px;padding:10px 12px;background:var(--accent-soft);display:none}\n.status.show{display:block}\n.status ol{margin:4px 0 0;padding-left:18px}\n.status li.done{color:var(--ok)}\n.status li.run{font-weight:700}\n.status li.err{color:var(--bad)}\n.status li.skip{color:var(--muted)}\ndetails.sec{border:1px solid var(--line);border-radius:8px;margin-bottom:8px;background:var(--panel)}\ndetails.sec>summary{cursor:pointer;padding:9px 12px;font-weight:700;font-size:13px;list-style:none;display:flex;justify-content:space-between;gap:8px}\ndetails.sec>summary::-webkit-details-marker{display:none}\ndetails.sec>summary::after{content:\"＋\";color:var(--muted)}\ndetails.sec[open]>summary::after{content:\"－\"}\ndetails.sec .body{padding:2px 12px 12px}\n.fld.unc .in{border-color:var(--warn);background:var(--warn-soft)}\n.fld .hint{font-size:11px;color:var(--muted);margin-top:3px;line-height:1.45}\n.fld.unc .hint{color:var(--warn)}\n.chip{display:inline-block;font-size:10px;padding:1px 6px;border-radius:9px;margin-left:6px;vertical-align:1px;background:var(--accent-soft);color:var(--accent)}\n.chip.ai{background:var(--warn-soft);color:var(--warn)}\n.chip.web{background:var(--ok-soft);color:var(--ok)}\n.chip.doc{background:#e8eefc;color:#2a4a9b}\n.ex-row{display:grid;grid-template-columns:minmax(90px,34%) 1fr auto;gap:6px;align-items:center;margin-top:6px}\n.ex-row .hint{grid-column:1/-1}\n.bin li .dk{font-size:15px;line-height:1}\n.drop-more{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 4px}\n.drop-more .note{font-size:11px}\n.ver{font-size:10.5px;color:var(--muted);margin-left:6px;white-space:nowrap}\n.linkbox{display:flex;gap:6px;margin-top:8px}\n.linkbox input{flex:1;min-width:0;font-size:12px}\n#pasteBox .mbox{max-width:640px}\n#pasteBox .pg-body textarea{width:100%;min-height:220px}\n.legend{font-size:11px;color:var(--muted);margin:4px 0 10px}\n.note{font-size:12px;color:var(--muted)}\n.intern{font-size:12px;background:var(--accent-soft);border-radius:6px;padding:8px 10px;white-space:pre-wrap}\n.qcard{border:1px solid var(--warn);background:var(--warn-soft);border-radius:8px;padding:10px 12px;margin-bottom:10px}\n.qcard h3{margin:0 0 6px;font-size:13px}\n.q{border-top:1px dashed var(--line);padding:8px 0 4px}\n.q:first-of-type{border-top:none}\n.q p{margin:0 0 6px;font-size:13px}\n.q .opts{display:flex;flex-wrap:wrap;gap:6px}\n.q .row{display:flex;gap:6px;margin-top:6px}\n.q .row input{flex:1}\n.facts{font-size:12px}\n.facts table{width:100%;border-collapse:collapse;margin:4px 0 8px}\n.facts td,.facts th{border-bottom:1px solid var(--line);padding:3px 4px;text-align:left;vertical-align:top}\n.facts th{color:var(--muted);font-weight:500;white-space:nowrap;width:1%}\n.facts td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}\n.toolbar{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;margin-bottom:14px}\n.toolbar .note{flex:1;text-align:right}\n.banner{background:var(--warn-soft);color:var(--ink);border:1px solid var(--warn);border-radius:8px;padding:8px 12px;font-size:12px;margin-bottom:14px}\n.banner.bad{background:var(--bad-soft);border-color:var(--bad)}\n.pages{display:flex;flex-direction:column;align-items:center;gap:26px}\n.pg-wrap{position:relative}\n.pg-tag{position:absolute;left:-2px;top:-20px;font-size:11px;color:var(--muted)}\n.pg-scale{transform-origin:top left}\n.pg-box{box-shadow:0 2px 14px rgba(0,0,0,.18);background:#fff}\n.toggles{display:flex;flex-direction:column;gap:4px;font-size:13px}\n.toggles label{display:flex;gap:6px;align-items:center;cursor:pointer}\n.toggles select{font-size:12px;padding:2px 4px;border:1px solid var(--line);border-radius:4px;background:var(--panel)}\n.toast{position:fixed;right:20px;bottom:20px;background:var(--ink);color:var(--panel);padding:10px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;pointer-events:none;max-width:440px;z-index:40}\n.toast.show{opacity:1;transform:none}\n.busy{position:fixed;inset:0;background:var(--bg);z-index:30;display:none;place-items:center;text-align:center}\n.busy.show{display:grid}\n.busy b{display:block;font-size:18px;margin-bottom:6px}\n.busy span{color:var(--muted)}\n/* 計測モーダル */\n.modal{position:fixed;inset:0;background:rgba(10,14,20,.55);z-index:35;display:none;align-items:center;justify-content:center;padding:16px}\n.modal.show{display:flex}\n.pg-guide{max-width:620px;width:100%}\n.pg-guide .mtop{display:flex;align-items:center;justify-content:space-between;gap:10px}\n.pg-body{padding:6px 18px 18px;line-height:1.75;font-size:14px}\n.pg-body ul{margin:8px 0 10px;padding-left:20px}\n.pg-body li{margin:6px 0}\n.pcbadge{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:999px;background:#e8f0fb;color:#1f3a5f;font:700 11px/1.6 var(--f-body, sans-serif);letter-spacing:.04em;vertical-align:middle}\n#aiSet[hidden]{display:none!important}\n#aiSet .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}\n#aiKeyState{font-weight:700;font-size:12.5px;margin:2px 0 6px}\n#coDist[hidden],#coLinkBox[hidden]{display:none!important}\n#coDist{margin-top:14px;padding-top:12px;border-top:1px dashed var(--line)}\n.dist-h{font-size:13.5px;margin:0 0 2px}\n#printArea{display:none}\n@media print{\n  @page{size:A4 portrait;margin:0}\n  html,body{background:#fff!important;margin:0!important;padding:0!important}\n  body>*:not(#printArea){display:none!important}\n  #printArea{display:block!important}\n  #printArea .pp{width:210mm;height:296mm;overflow:hidden;break-after:page;page-break-after:always;break-inside:avoid}\n  #printArea .pp:last-child{break-after:auto;page-break-after:auto}\n  #printArea .pp img{width:100%;height:100%;object-fit:contain;display:block}\n}\n.mbox{background:var(--panel);border-radius:10px;width:min(1100px,100%);max-height:100%;display:flex;flex-direction:column;overflow:hidden}\n.mtop,.mbot{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--line);font-size:13px}\n.mbot{border-bottom:none;border-top:1px solid var(--line)}\n.mtop b{font-size:15px}\n.mtop input,.mbot input,.mtop select{width:80px;border:1px solid var(--line);border-radius:4px;padding:3px 6px;background:var(--panel)}\n.mtop select{width:auto;max-width:260px}\n.mcv{overflow:auto;flex:1;min-height:200px;background:#f4f4f4}\n.mcv canvas{display:block;cursor:crosshair}\n.mres{font-weight:700;font-size:15px;color:var(--cta)}\n@media (max-width:900px){.wrap{grid-template-columns:1fr}.side{position:static;max-height:none;border-right:none}}\n@media (prefers-reduced-motion:reduce){*{transition:none!important}}\n\n/* ===== 印刷シート（常に白い紙） ===== */\n.sheet{width:794px;height:1123px;background:#fff;color:#111;position:relative;overflow:hidden;font-family:\"Noto Sans JP\",sans-serif;--fs:11.2px;font-size:var(--fs)}\n.sheet.land{width:1123px;height:794px}\n.s1{padding:28px 34px 24px;display:flex;flex-direction:column;gap:7px}\n.catch{border:1.5px solid #1f3a5f;background:#eef4fb;padding:8px 12px 9px;line-height:1.55;position:relative}\n.catch::before{content:\"\";position:absolute;inset:2px;border:1px solid #c9d8ea;pointer-events:none}\n.catch .t{font-weight:900;color:#1f3a5f;font-size:calc(var(--fs) * 1.36);text-align:center}\n.catch .l{font-weight:500;font-size:calc(var(--fs) * 1.06);text-align:center}\n.pts{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px;margin-top:7px;padding-top:7px;border-top:1px dashed #9db3cf;position:relative}\n.pt{display:flex;gap:6px;align-items:flex-start;line-height:1.45;font-size:calc(var(--fs) * .93)}\n.ptnote{font-size:calc(var(--fs) * .66);color:#445;text-align:right;margin-top:3px;line-height:1.25}\n.rs-web{margin:4px 0 8px;padding-left:18px}.rs-web li{margin:2px 0}\n.pt b{flex:none;background:#1f3a5f;color:#fff;font-size:calc(var(--fs) * .78);padding:1px 6px;border-radius:2px;margin-top:2px;letter-spacing:.04em;min-width:52px;text-align:center}\n.s-title{text-align:center;font-family:\"Noto Serif JP\",serif;font-weight:800;font-size:calc(var(--fs) * 1.8);letter-spacing:.5em;margin:0 0 -1px;padding-left:.5em}\ntable.gai{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed;border:1.6px solid #111}\ntable.gai td{border:0;border-right:.8px solid #333;border-bottom:.8px solid #333;padding:2px 6px;vertical-align:middle;line-height:1.38;height:calc(var(--fs) * 1.8)}\ntable.gai td.cat{width:76px;text-align:center;font-weight:700;background:#1f3a5f;color:#fff;letter-spacing:.3em;padding-left:.3em;border-bottom-color:#6d84a3}\ntable.gai td.sub{width:92px;text-align:center;background:#f2f5f9;color:#222;font-weight:500;letter-spacing:.12em}\ntable.gai td.sub2{text-align:center;background:#f2f5f9;letter-spacing:.12em}\ntable.gai td.sub.exl{letter-spacing:0;font-size:.9em;line-height:1.25}\ntable.gai td.v{font-weight:500}\ntable.gai td.c{text-align:center;font-weight:500}\ntable.gai td.name{font-size:calc(var(--fs) * 1.45);font-weight:700;letter-spacing:.04em}\ntable.gai td.price{font-size:calc(var(--fs) * 1.6);font-weight:900;text-align:center;letter-spacing:.12em;color:#c2410c}\n.cn{display:inline-block;width:1.15em;text-align:left}\n.ar{display:flex;align-items:baseline;gap:4px;justify-content:center;font-variant-numeric:tabular-nums}\n.ar .k{font-weight:700;min-width:72px;text-align:right}\n.ar .t{color:#333}\n.tr-row{display:grid;grid-template-columns:1.25fr 1fr .55fr;gap:6px}\n.tr-row span:nth-child(3){text-align:right;font-weight:700}\n.rmk{display:flex;flex:1;min-height:56px;border:1.6px solid #111;border-top-width:0;margin-top:-7px}\n.rmk .cat{width:76px;flex:none;display:flex;align-items:center;justify-content:center;background:#1f3a5f;color:#fff;font-weight:700;letter-spacing:.3em;padding-left:.3em}\n.rmk .body{padding:7px 12px;line-height:1.65;white-space:pre-wrap;flex:1;font-weight:500}\n.foot{display:grid;grid-template-columns:1fr 1.15fr;border:1.6px solid #111;margin-top:4px}\n.foot .a{padding:7px 12px;border-right:1px solid #111;display:flex;flex-direction:column;justify-content:space-between;gap:3px}\n.foot .a .lic{font-size:calc(var(--fs) * .92)}\n.foot .a .assoc{font-size:calc(var(--fs) * .78);color:#333;white-space:pre-wrap;line-height:1.45}\n.foot .a .co{font-size:calc(var(--fs) * 1.55);font-weight:900;letter-spacing:.08em}\n.foot .a .co .br{font-size:.66em;margin-left:.6em;letter-spacing:.12em}\n.foot .a .lixil{display:inline-block;background:#e2580e;color:#fff;font-size:calc(var(--fs) * .72);font-weight:700;padding:1px 6px;letter-spacing:.06em;align-self:flex-start}\n.foot .b{padding:6px 10px 6px 12px;display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center}\n.foot .b .tel{color:#c2410c;font-weight:900;font-size:calc(var(--fs) * 1.6);letter-spacing:.06em;line-height:1.2}\n.foot .b .ln{font-size:calc(var(--fs) * .88);line-height:1.5}\n.foot .b .qr{text-align:center;font-size:calc(var(--fs) * .72)}\n.foot .b .qr img{width:66px;height:66px;display:block;image-rendering:pixelated}\n.hl .unc{background:#fff0c2;box-shadow:inset 0 -2px 0 #e0a52b}\n.sheet.photo{background:#111}\n.sheet .bgimg{position:absolute;inset:0;background-size:cover;background-position:center}\n.sheet.mapp,.sheet.ph{display:flex;flex-direction:column;padding:26px 30px 22px}\n.mhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;border-bottom:2px solid #1f3a5f;padding-bottom:5px;margin-bottom:12px}\n.mhead b{font-size:20px;color:#1f3a5f;letter-spacing:.2em;white-space:nowrap}\n.mhead span{font-size:11px;color:#555;text-align:right}\n.mbody{flex:1;display:flex;align-items:center;justify-content:center;min-height:0}\n.mbody img{max-width:100%;max-height:100%;display:block}\n.mfoot{font-size:10px;color:#666;text-align:right;margin-top:8px}\n.phbox{flex:1;display:grid;gap:8px;min-height:0}\n.phc{position:relative;background-size:cover;background-position:center;background-color:#e9ecef;min-height:0}\n.phc span{position:absolute;left:0;bottom:0;background:rgba(17,24,39,.74);color:#fff;font-size:11px;padding:3px 9px;letter-spacing:.04em;max-width:100%}\n.phbox.L5{grid-template-columns:1fr 1fr;grid-template-rows:1.6fr 1fr 1fr}\n.phbox.L5 .c0{grid-column:1/3}\n.phbox.P5{grid-template-columns:1.2fr 1fr;grid-template-rows:1fr 1fr .95fr}\n.phbox.P5 .c0{grid-row:1/3}\n.phbox.L4{grid-template-columns:1fr 1fr 1fr;grid-template-rows:1.7fr 1fr}\n.phbox.L4 .c0{grid-column:1/4}\n.phbox.P4{grid-template-columns:1.25fr 1fr;grid-template-rows:1fr 1fr 1fr}\n.phbox.P4 .c0{grid-row:1/4}\n.phbox.L3,.phbox.P3{grid-template-columns:1fr 1fr;grid-template-rows:1.6fr 1fr}\n.phbox.L3 .c0,.phbox.P3 .c0{grid-column:1/3}\n.phbox.L2,.phbox.P2{grid-template-columns:1fr;grid-template-rows:1.4fr 1fr}\n.phbox.L1,.phbox.P1{grid-template-columns:1fr;grid-template-rows:1fr}\n.phbox.G6{grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr 1fr}\n\u003c/style>\n\u003c/head>\n\u003cbody>\n\u003cheader class=\"top\">\n  \u003cdiv class=\"brand\">\u003cb>物件資料メーカー\u003c/b>\u003cspan>株式会社大央ハウジング｜登記簿・物件レポート・地図・写真から物件概要書を自動作成\u003c/span>\u003c/div>\n  \u003cspan class=\"aichip\" id=\"aiChip\" role=\"status\">AI：確認中…\u003c/span>\n  \u003cdiv class=\"sp\">\u003c/div>\n  \u003cbutton class=\"btn ghost\" id=\"btnNew\" type=\"button\">新しい物件を作る\u003c/button>\n  \u003cbutton class=\"btn ghost\" id=\"btnPdf\" type=\"button\">PDFで書き出す\u003c/button>\n  \u003cbutton class=\"btn primary\" id=\"btnPrint\" type=\"button\">🖨 印刷する\u003c/button>\n\u003c/header>\n\u003cdiv class=\"wrap\">\n  \u003caside class=\"side\">\n    \u003csection class=\"step\">\n      \u003ch2>\u003cspan class=\"n\">1\u003c/span>資料をまとめてドロップ\u003c/h2>\n      \u003cdiv class=\"drop\" id=\"drop\" tabindex=\"0\" role=\"button\" aria-label=\"ファイルを選択\">\n        \u003cstrong>登記簿・物件レポート・公図・地図・写真・その他の資料\u003c/strong>\n        \u003csmall>PDF・画像・Word・Excel・CSV・テキストを何件でも一度に。他社の販売図面やポータルの物件ページも読み取ります\u003c/small>\n        \u003cinput type=\"file\" id=\"file\" multiple accept=\".pdf,application/pdf,image/*,.docx,.docm,.xlsx,.xlsm,.pptx,.csv,.tsv,.txt,.md,.html,.htm,.eml,.json\" hidden>\n      \u003c/div>\n      \u003cdiv class=\"drop-more\">\u003cbutton class=\"btn sm\" id=\"btnPasteText\" type=\"button\">文章を貼り付けて読み込む\u003c/button>\u003cspan class=\"note\">画面写し（スクリーンショット）や文章は Ctrl+V（Macは⌘+V）でも入れられます\u003c/span>\u003c/div>\n      \u003cdiv id=\"bins\">\u003c/div>\n    \u003c/section>\n    \u003csection class=\"step\">\n      \u003ch2>\u003cspan class=\"n\">2\u003c/span>備考メモ（話すだけでOK）と自動作成\u003c/h2>\n      \u003cdiv class=\"memo-h\">\n        \u003clabel class=\"f\" for=\"memo\">備考メモ \u003cspan class=\"note\">（思いついた順でOK）\u003c/span>\u003c/label>\n        \u003cbutton class=\"btn sm mic\" id=\"btnMic\" type=\"button\" hidden aria-pressed=\"false\">🎤 話して入力\u003c/button>\n      \u003c/div>\n      \u003ctextarea class=\"in\" id=\"memo\" rows=\"5\" placeholder=\"例）えーと、この物件は借地権で、地代は年間30万円かかります。あと雨漏りの箇所がいくつかあって、旧耐震の建物です。現況は賃貸中で、引渡しはご相談で。\">\u003c/textarea>\n      \u003cdiv class=\"mic-live\" id=\"micLive\" aria-live=\"polite\">\u003c/div>\n      \u003cdiv class=\"memo-foot\">\n        \u003cp class=\"note\">「物件資料を自動作成」を押すと、AIが備考欄に箇条書きで整理します。借地権・現況などは概要の欄にも反映します。\u003cspan id=\"micKbd\" hidden>スマホ・タブレットでは、キーボードのマイク（音声入力）で話して入力できます。\u003c/span>\u003c/p>\n        \u003cbutton class=\"btn sm\" id=\"btnTidy\" type=\"button\">備考だけ整理する\u003c/button>\n      \u003c/div>\n      \u003clabel class=\"f\" for=\"memoPrice\">売出価格（空欄ならレポートの想定価格）\u003c/label>\u003cinput class=\"in\" id=\"memoPrice\" placeholder=\"例）7億5,000万円\">\n      \u003cdiv class=\"grid2\">\n        \u003cdiv>\u003clabel class=\"f\" for=\"memoOffice\">帯（店舗）\u003c/label>\u003cselect class=\"in\" id=\"memoOffice\">\u003c/select>\u003c/div>\n        \u003cdiv>\u003clabel class=\"f\" for=\"memoTanto\">担当者 \u003cspan class=\"note\">（手入力できます）\u003c/span>\u003c/label>\u003cinput class=\"in\" id=\"memoTanto\" list=\"tantoList\" autocomplete=\"off\" placeholder=\"例）山田太郎 090-1234-5678\">\u003cdatalist id=\"tantoList\">\u003c/datalist>\u003c/div>\n      \u003c/div>\n      \u003clabel class=\"chk\">\u003cinput type=\"checkbox\" id=\"hiAcc\" checked> 高精度モード（時間はかかりますが、より慎重に読み取ります）\u003c/label>\n      \u003clabel class=\"chk\">\u003cinput type=\"checkbox\" id=\"webOn\" checked> 周辺環境とネットの情報を調べて、アピールポイントに使う \u003cspan class=\"note\" id=\"webOnNote\">（周辺の施設・徒歩の道のり・前面道路と間口・学校区・標高を地図で調べます。無料）\u003c/span>\u003c/label>\n      \u003cbutton class=\"btn primary go\" id=\"btnGen\" type=\"button\">物件資料を自動作成\u003c/button>\n      \u003cdiv class=\"status\" id=\"status\" aria-live=\"polite\">\u003c/div>\n      \u003cdetails class=\"sec\" style=\"margin-top:12px\" id=\"webSec\">\n        \u003csummary>ネットの情報で裏付ける（任意）\u003c/summary>\n        \u003cdiv class=\"body\">\n          \u003cp class=\"note\" id=\"webNote\" style=\"margin:6px 0 8px\">この表示のAIはインターネットを直接検索できません。ネットで裏付けたいときは、指示文をコピーして Claude に貼り付け、返ってきた回答をここへ貼り付けてください。キャッチコピー・アピールポイント・交通・学校区に反映します。\u003c/p>\n          \u003cdiv style=\"display:flex;gap:8px;flex-wrap:wrap;align-items:center\">\u003cbutton class=\"btn sm\" id=\"btnCopyPrompt\" type=\"button\">調査の指示文をコピー\u003c/button>\u003ca href=\"https://claude.ai/new\" target=\"_blank\" rel=\"noopener\" class=\"note\">Claude を開く ↗\u003c/a>\u003c/div>\n          \u003ctextarea class=\"in\" id=\"promptBox\" rows=\"4\" style=\"margin-top:8px;display:none\" readonly>\u003c/textarea>\n          \u003ctextarea class=\"in\" id=\"webPaste\" rows=\"4\" style=\"margin-top:8px\" placeholder=\"Claude の回答をここに貼り付け\">\u003c/textarea>\n          \u003cbutton class=\"btn sm\" id=\"btnImport\" type=\"button\" style=\"margin-top:6px\">回答を取り込む\u003c/button>\n        \u003c/div>\n      \u003c/details>\n      \u003cdetails class=\"sec\" id=\"aiSet\" hidden>\n        \u003csummary>AIの設定（パソコン版）\u003c/summary>\n        \u003cdiv class=\"body\">\n          \u003cp class=\"note\" style=\"margin:6px 0 8px\">AI（物件レポート・公図・地図・その他の資料の読み取り、資料の判別、写真選び、アピールポイントの作成など）を使うには、Anthropic社のAPIキーが必要です。利用料は使った分だけで、標準の高性能モデル（Claude Opus 5.5）では物件資料1件あたり約50円が目安です。キーはこのパソコンのブラウザの中にだけ保存され、AIに読み取りを頼むときだけAnthropic社へ送られます。共用のパソコンでは、使い終わったら「キーを消す」を押してください。\u003c/p>\n          \u003cdiv id=\"aiKeyState\">APIキー：未設定\u003c/div>\n          \u003clabel class=\"f\" for=\"aiKey\">APIキー\u003c/label>\u003cinput class=\"in\" id=\"aiKey\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"sk-ant-…\">\n          \u003clabel class=\"f\" for=\"aiModel\">AIのモデル\u003c/label>\n          \u003cselect class=\"in\" id=\"aiModel\">\n            \u003coption value=\"\">おすすめ：Claude Opus 5.5（高性能・1件あたり約50円）\u003c/option>\n            \u003coption value=\"claude-sonnet-5-5\">Claude Sonnet 5.5（標準・約半額）\u003c/option>\n            \u003coption value=\"claude-haiku-5-5\">Claude Haiku 5.5（速い・とても安い・精度は下がる）\u003c/option>\n          \u003c/select>\n          \u003cdiv class=\"row\">\u003cbutton class=\"btn sm primary\" id=\"aiSave\" type=\"button\">保存してAIを使う\u003c/button>\u003cbutton class=\"btn sm\" id=\"aiClear\" type=\"button\">キーを消す\u003c/button>\u003c/div>\n          \u003cp class=\"note\" style=\"margin-top:8px\">APIキーは Anthropic のコンソール（platform.claude.com）で発行できます。\u003c/p>\n          \u003cdiv id=\"coDist\" hidden>\n            \u003ch3 class=\"dist-h\">社員に配るリンク・ファイル（AI付き）\u003c/h3>\n            \u003cp class=\"note\" style=\"margin:4px 0 8px\">\u003cb>社員用リンク\u003c/b>：開くだけで、claude.ai のアカウントもAPIキーの入力もなしにAIまで使えるWeb版のリンクです（スマホでも使えます）。\u003cb>社員用ファイル\u003c/b>：同じことができる「物件資料メーカー_社内用.html」です（店舗・担当者の一覧も入ります）。\u003cb>どちらも社外の人には渡さないでください\u003c/b>。リンクやファイルの中のキーは読みにくくしてありますが、完全には隠せません。漏れたときは、Anthropicのコンソールでキーを無効にして作り直してください。\u003c/p>\n            \u003clabel class=\"f\" for=\"coKey\">社員用のAPIキー \u003cspan class=\"note\">（空欄ならこのパソコンのキー。社員用に別のキーを発行するのがおすすめ）\u003c/span>\u003c/label>\n            \u003cinput class=\"in\" id=\"coKey\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"空欄ならこのパソコンのキーを使います\">\n            \u003cdiv class=\"row\">\u003cbutton class=\"btn sm primary\" id=\"coLink\" type=\"button\">社員用のリンクを作る\u003c/button>\u003cbutton class=\"btn sm\" id=\"coMake\" type=\"button\">社員用のファイルを作る\u003c/button>\u003c/div>\n            \u003cdiv class=\"linkbox\" id=\"coLinkBox\" hidden>\u003cinput class=\"in\" id=\"coLinkOut\" readonly aria-label=\"社員用リンク\">\u003cbutton class=\"btn sm\" id=\"coLinkCopy\" type=\"button\">コピー\u003c/button>\u003c/div>\n          \u003c/div>\n        \u003c/div>\n      \u003c/details>\n    \u003c/section>\n    \u003csection class=\"step\">\n      \u003ch2>\u003cspan class=\"n\">3\u003c/span>内容の確認・修正\u003c/h2>\n      \u003cdiv class=\"legend\">黄色の項目は推定です。確認した値に書き換えるとすぐプレビューに反映され、黄色が消えます。\u003c/div>\n      \u003cdiv id=\"qbox\">\u003c/div>\n      \u003cdiv id=\"form\">\u003c/div>\n    \u003c/section>\n  \u003c/aside>\n  \u003cmain class=\"stage\">\n    \u003cdiv class=\"toolbar\">\n      \u003cdiv class=\"toggles\">\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgPts\" checked> アピールポイントを載せる\u003c/label>\n        \u003clabel>写真ページ \u003cselect id=\"tgPhoto\">\u003coption value=\"5\">5枚レイアウト\u003c/option>\u003coption value=\"1\">外観1枚（全面）\u003c/option>\u003coption value=\"0\">入れない\u003c/option>\u003c/select>\u003c/label>\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgCap\" checked> 写真に説明を入れる\u003c/label>\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgMapHead\" checked> 地図ページに見出しを付ける\u003c/label>\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgEnhance\" checked> 写真を明るく補正する\u003c/label>\n        \u003clabel>\u003cinput type=\"checkbox\" id=\"tgHl\" checked> 要確認の項目をプレビューで強調（PDFには出ません）\u003c/label>\n      \u003c/div>\n      \u003cdiv class=\"note\" id=\"pageCount\">\u003c/div>\n    \u003c/div>\n    \u003cdiv class=\"banner\" id=\"sampleBanner\">いま表示しているのは見本（前島三丁目一棟ビル）です。「新しい物件を作る」を押してから資料を入れてください。\u003c/div>\n    \u003cdiv class=\"banner bad\" id=\"aiBanner\" style=\"display:none\">\u003c/div>\n    \u003cdiv class=\"banner bad\" id=\"errBanner\" style=\"display:none\" role=\"alert\">\u003c/div>\n    \u003cdetails class=\"order\" id=\"orderBox\" open>\n      \u003csummary>\u003cb>資料の順番（PDFの並び）\u003c/b>\u003cspan class=\"note\" id=\"orderMode\">\u003c/span>\u003c/summary>\n      \u003cdiv class=\"order-body\">\n        \u003cp class=\"note\">行をドラッグするか ▲▼ で入れ替えられます。✕ で外した資料はPDFに入りません（「戻す」で元に戻せます）。資料の種類もここで直せます。\u003c/p>\n        \u003col class=\"order-list\" id=\"orderList\">\u003c/ol>\n        \u003cbutton class=\"btn sm\" id=\"orderReset\" type=\"button\">標準の順番に戻す\u003c/button>\n      \u003c/div>\n    \u003c/details>\n    \u003cdiv class=\"pages\" id=\"pages\">\u003c/div>\n  \u003c/main>\n\u003c/div>\n\u003cdiv class=\"modal\" id=\"printGuide\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"pgTitle\">\n  \u003cdiv class=\"mbox pg-guide\">\n    \u003cdiv class=\"mtop\">\u003cb id=\"pgTitle\">印刷用のPDFを用意しました\u003c/b>\u003cspan class=\"sp\">\u003c/span>\u003cbutton class=\"btn sm\" id=\"pgClose\" type=\"button\">閉じる\u003c/button>\u003c/div>\n    \u003cdiv class=\"pg-body\" id=\"pgBody\">\n      \u003cp>保存したPDFを開いて、プリンター（コピー機）を選んで印刷してください。\u003c/p>\n      \u003cul>\n        \u003cli>\u003cb>パソコン：\u003c/b>ダウンロードしたPDFを開き、\u003cb>Ctrl＋P\u003c/b>（Macは\u003cb>⌘＋P\u003c/b>）→ プリンターでコピー機を選んで「印刷」。用紙は\u003cb>A4\u003c/b>、倍率は\u003cb>「実際のサイズ」または「用紙に合わせる」\u003c/b>にしてください。\u003c/li>\n        \u003cli>\u003cb>iPhone・iPad：\u003c/b>表示された共有メニューの\u003cb>「プリント」\u003c/b>から、コピー機を選んで印刷できます（コピー機がAirPrintに対応している場合）。\u003c/li>\n      \u003c/ul>\n      \u003cp class=\"note\">このアプリはclaude.aiの安全な枠の中で動いているため、ページから直接プリンターの画面を開くことができません。そのため、印刷用のPDFを保存してから印刷する流れになっています。\u003c/p>\n    \u003c/div>\n  \u003c/div>\n\u003c/div>\n\u003cdiv class=\"modal\" id=\"measure\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"msTitle\">\n  \u003cdiv class=\"mbox\">\n    \u003cdiv class=\"mtop\">\n      \u003cb id=\"msTitle\">図面で測る\u003c/b>\n      \u003cselect id=\"msMap\" aria-label=\"図面\">\u003c/select>\n      \u003cspan id=\"msScaleWrap\">縮尺 1/\u003cinput id=\"msDen\" type=\"number\" min=\"50\" step=\"50\" value=\"500\" aria-label=\"縮尺の分母\">\u003c/span>\n      \u003cbutton class=\"btn sm\" id=\"msZoomOut\" type=\"button\" aria-label=\"縮小\">－\u003c/button>\n      \u003cbutton class=\"btn sm\" id=\"msZoomIn\" type=\"button\" aria-label=\"拡大\">＋\u003c/button>\n      \u003cspan class=\"note\" id=\"msInfo\">\u003c/span>\n      \u003cspan style=\"flex:1\">\u003c/span>\n      \u003cbutton class=\"btn sm\" id=\"msClose\" type=\"button\">閉じる\u003c/button>\n    \u003c/div>\n    \u003cdiv class=\"mcv\" id=\"msWrap\">\u003ccanvas id=\"msCanvas\">\u003c/canvas>\u003c/div>\n    \u003cdiv class=\"mbot\">\n      \u003cspan class=\"note\">2点をクリックすると距離を測ります。\u003c/span>\n      \u003cspan class=\"mres\" id=\"msRes\">—\u003c/span>\n      \u003cbutton class=\"btn sm\" id=\"msToFront\" type=\"button\" disabled>間口に入れる\u003c/button>\n      \u003cbutton class=\"btn sm\" id=\"msToRoad\" type=\"button\" disabled>道路幅員に入れる\u003c/button>\n      \u003cspan class=\"note\">｜縮尺が分からない図面は、縮尺バーなど長さの分かる2点を測って\u003c/span>\n      \u003cinput id=\"msLen\" type=\"number\" step=\"0.1\" placeholder=\"長さm\" aria-label=\"既知の長さ（メートル）\">\n      \u003cbutton class=\"btn sm\" id=\"msCalib\" type=\"button\" disabled>で校正\u003c/button>\n    \u003c/div>\n  \u003c/div>\n\u003c/div>\n\u003cdiv id=\"offscreen\" style=\"position:fixed;left:0;top:0;z-index:-10;pointer-events:none\" aria-hidden=\"true\">\u003c/div>\n\u003cdiv class=\"busy\" id=\"busy\">\u003cdiv>\u003cb>PDFを作成しています\u003c/b>\u003cspan>ページ数が多いと数十秒かかります\u003c/span>\u003c/div>\u003c/div>\n\u003cdiv class=\"modal\" id=\"pasteBox\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"pbTitle\">\n  \u003cdiv class=\"mbox pg-guide\">\n    \u003cdiv class=\"mtop\">\u003cb id=\"pbTitle\">文章を貼り付けて読み込む\u003c/b>\u003cspan class=\"sp\">\u003c/span>\u003cbutton class=\"btn sm\" id=\"pbClose\" type=\"button\">閉じる\u003c/button>\u003c/div>\n    \u003cdiv class=\"pg-body\">\n      \u003cp class=\"note\" style=\"margin:0 0 8px\">グーホーム・うちなーらいふなどの物件ページや、他社から届いたメール・資料の文章を貼り付けてください。ページを開いて Ctrl+A（すべて選ぶ）→ Ctrl+C（コピー）→ ここに Ctrl+V で入ります。写真は画面写しで入れてください。\u003c/p>\n      \u003clabel class=\"f\" for=\"pbName\">資料の名前（任意）\u003c/label>\u003cinput class=\"in\" id=\"pbName\" placeholder=\"例）グーホームの物件ページ\">\n      \u003clabel class=\"f\" for=\"pbText\">文章\u003c/label>\u003ctextarea class=\"in\" id=\"pbText\" placeholder=\"ここに貼り付け\">\u003c/textarea>\n      \u003cdiv style=\"display:flex;gap:8px;margin-top:10px\">\u003cbutton class=\"btn primary\" id=\"pbOk\" type=\"button\">読み込む\u003c/button>\u003c/div>\n    \u003c/div>\n  \u003c/div>\n\u003c/div>\n\u003cdiv class=\"toast\" id=\"toast\" role=\"status\">\u003c/div>\n\u003cdiv id=\"printArea\" aria-hidden=\"true\">\u003c/div>\n@@APP_SCRIPTS@@\n\u003c/body>\n\u003c/html>\n";</script>
 <script type="text/plain" id="pdfWorkerSrc" data-app="worker">/**
  * @licstart The following is the entire license notice for the
  * JavaScript code in this page
@@ -4081,10 +4090,13 @@ window.__CMAPS={"RKSJ-V":"A+BSQ29weXJpZ2h0IDE5OTAtMjAwOSBBZG9iZSBTeXN0ZW1zIEluY2
   const radiusOf = cat => (CATS.find(c => c.cat === cat) || CATS.find(c => c.cat === "学校")).r;
   async function facilities(pt) {
     const parts = CATS.map(c => `nwr${c.q}[name](${bbox(pt, c.r)});`).join("\n");
-    const ql = `[out:json][timeout:25];\n(\n${parts}\n);\nout tags center 900;`;
+    // 近くの道路（名前・路線番号）も一緒に取る（前面道路の名前に使う）
+    const roadQ = `way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)$"](${bbox(pt, 90)});`;
+    const ql = `[out:json][timeout:25];\n(\n${parts}\n);\nout tags center 900;\n${roadQ}\nout tags geom 60;`;
     const data = await overpass(ql);
-    const out = [];
+    const out = [], ways = [];
     for (const el of data.elements || []) {
+      if (el.type === "way" && Array.isArray(el.geometry) && el.tags?.highway) { ways.push({ name: el.tags["name:ja"] || el.tags.name || "", ref: el.tags.ref || "", hw: el.tags.highway, pts: el.geometry.map(g => [g.lon, g.lat]) }); continue; }
       const tags = el.tags || {}, nm = tags["name:ja"] || tags.name || "", br = tags["branch:ja"] || tags.branch || "";
       const name = br && !nm.includes(br) ? nm + br : nm; if (!name) continue; // 「マックスバリュ」＋「泊店」のように支店名を付ける
       const lat = el.lat ?? el.center?.lat, lng = el.lon ?? el.center?.lon; if (lat == null || lng == null) continue;
@@ -4095,7 +4107,8 @@ window.__CMAPS={"RKSJ-V":"A+BSQ29weXJpZ2h0IDE5OTAtMjAwOSBBZG9iZSBTeXN0ZW1zIEluY2
     // 同じ名前は近い方だけ（バス停は上り・下りで2つあることが多い）
     const seen = new Map();
     for (const f of out.sort((a, b) => a.straight - b.straight)) { const k = f.cat + "|" + f.name.replace(/\s/g, ""); if (!seen.has(k)) seen.set(k, f); }
-    return [...seen.values()];
+    const list = [...seen.values()]; list.osmWays = ways;
+    return list;
   }
 
   /* ---------- 徒歩の道のり（主な施設だけ。まとめて1回で、だめなら1件ずつ） ---------- */
@@ -4124,14 +4137,372 @@ window.__CMAPS={"RKSJ-V":"A+BSQ29weXJpZ2h0IDE5OTAtMjAwOSBBZG9iZSBTeXN0ZW1zIEluY2
     return { ok, by: "route" };
   }
 
-  window.Near = { geocode, elevation, facilities, walkRoutes, overpass, dist, walkMin, CATS: CATS.map(c => c.cat) };
+  /* ---------- 前面道路（国土地理院のベクトルタイル：道路中心線の分類・幅員区分、建物の形） ---------- */
+  // ベクトルタイル（Mapbox Vector Tile）を読む小さな仕組み
+  function mvtDecode(ab) {
+    const b = new Uint8Array(ab); let p = 0;
+    const varint = () => { let r = 0, m = 1, c; do { c = b[p++]; r += (c & 0x7f) * m; m *= 128; } while (c >= 0x80); return r; };
+    const skip = w => { if (w === 0) varint(); else if (w === 1) p += 8; else if (w === 2) { const l = varint(); p += l; } else if (w === 5) p += 4; else throw fail("mvt"); };
+    const td = new TextDecoder(), str = (s, e) => td.decode(b.subarray(s, e));
+    const packed = () => { const l = varint(), e = p + l, a = []; while (p < e) a.push(varint()); return a; };
+    const layers = {};
+    while (p < b.length) {
+      const k = varint(), f = k >> 3, w = k & 7;
+      if (f !== 3 || w !== 2) { skip(w); continue; }
+      const len = varint(), end = p + len, L = { name: "", keys: [], values: [], feats: [], extent: 4096 };
+      while (p < end) {
+        const k2 = varint(), f2 = k2 >> 3, w2 = k2 & 7;
+        if (f2 === 1) { const l = varint(); L.name = str(p, p + l); p += l; }
+        else if (f2 === 3) { const l = varint(); L.keys.push(str(p, p + l)); p += l; }
+        else if (f2 === 4) {
+          const l = varint(), e = p + l; let v = null;
+          while (p < e) { const k3 = varint(), f3 = k3 >> 3, w3 = k3 & 7; if (f3 === 1) { const l3 = varint(); v = str(p, p + l3); p += l3; } else if (f3 === 2) { v = new DataView(b.buffer, b.byteOffset + p, 4).getFloat32(0, true); p += 4; } else if (f3 === 3) { v = new DataView(b.buffer, b.byteOffset + p, 8).getFloat64(0, true); p += 8; } else if (f3 === 4 || f3 === 5) v = varint(); else if (f3 === 6) { const zz = varint(); v = zz % 2 ? -(zz + 1) / 2 : zz / 2; } else if (f3 === 7) v = !!varint(); else skip(w3); }
+          L.values.push(v);
+        } else if (f2 === 2) {
+          const l = varint(), e = p + l, F = { tags: [], type: 0, geom: [] };
+          while (p < e) { const k3 = varint(), f3 = k3 >> 3, w3 = k3 & 7; if (f3 === 2) F.tags = packed(); else if (f3 === 3) F.type = varint(); else if (f3 === 4) F.geom = packed(); else skip(w3); }
+          L.feats.push(F);
+        } else if (f2 === 5) L.extent = varint();
+        else skip(w2);
+      }
+      p = end; layers[L.name] = L;
+    }
+    return layers;
+  }
+  const mvtGeom = F => { const g = F.geom, out = []; let i = 0, x = 0, y = 0, cur = null; while (i < g.length) { const c = g[i++], id = c & 7, n = c >> 3; if (id === 1 || id === 2) { for (let j = 0; j < n; j++) { const dx = g[i++], dy = g[i++]; x += dx % 2 ? -(dx + 1) / 2 : dx / 2; y += dy % 2 ? -(dy + 1) / 2 : dy / 2; if (id === 1) { cur = [[x, y]]; out.push(cur); } else cur.push([x, y]); } } else if (id === 7 && cur) cur.push(cur[0]); } return out; };
+  const mvtProps = (L, F) => { const o = {}; for (let i = 0; i + 1 < F.tags.length; i += 2) o[L.keys[F.tags[i]]] = L.values[F.tags[i + 1]]; return o; };
+  // 道路分類（rdCtg）と幅員区分（rnkWidth）。国道58号＝0・4、県道＝1、市町村道＝2 で確かめた
+  const RD_CTG = { 0: "国道", 1: "県道", 2: "市町村道", 3: "高速道路", 4: "その他の道路" };
+  const RNK_W = { 0: "3m未満", 1: "約3〜5.5m", 2: "約5.5〜13m", 3: "約13〜19.5m", 4: "19.5m以上" };
+  const HALF_W = { 0: 1.5, 1: 2.2, 2: 4.5, 3: 8, 4: 12 };
+  const DIRS = ["北", "北東", "東", "南東", "南", "南西", "西", "北西"];
+  const tileXY = (pt, z) => { const n = 2 ** z, r = pt.lat * Math.PI / 180; return [(pt.lng + 180) / 360 * n, (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * n]; };
+  async function getBuf(url, ms = 15000) { const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), ms); try { const r = await fetch(url, { signal: ctl.signal }); if (!r.ok) throw fail("http", `HTTP ${r.status}`); return await r.arrayBuffer(); } finally { clearTimeout(tm); } }
+  function segNear(px, py, ax, ay, bx, by) { const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy; let t = L2 ? ((px - ax) * dx + (py - ay) * dy) / L2 : 0; t = Math.max(0, Math.min(1, t)); const cx = ax + t * dx, cy = ay + t * dy; return [Math.hypot(px - cx, py - cy), cx, cy]; }
+  function inPoly(x, y, ring) { let c = false; for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) { const [xi, yi] = ring[i], [xj, yj] = ring[j]; if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c; } return c; }
+  /* 国土地理院のベクトルタイル（道路・建物）。同じタイルを何度も取りに行かないように覚えておく */
+  const gsiCache = new Map();
+  function gsiTile(x, y, z = 16) {
+    const k = `${z}/${x}/${y}`;
+    if (!gsiCache.has(k)) {
+      gsiCache.set(k, getBuf(`https://cyberjapandata.gsi.go.jp/xyz/experimental_bvmap/${z}/${x}/${y}.pbf`).then(mvtDecode).catch(() => { gsiCache.delete(k); return null; }));
+      while (gsiCache.size > 40) gsiCache.delete(gsiCache.keys().next().value);
+    }
+    return gsiCache.get(k);
+  }
+  // 範囲（所在地の点から東西・南北に何m）にかかる道路中心線・道路縁・建物。座標は所在地の点からのメートル（東が+x、北が+y）
+  async function gsiRoads(pt, x0, y0, x1, y1) {
+    const z = 16, n = 2 ** z, kx = 111320 * Math.cos(pt.lat * Math.PI / 180), ky = 110540;
+    const t = (mx, my) => tileXY({ lng: pt.lng + mx / kx, lat: pt.lat + my / ky }, z).map(Math.floor);
+    const [ax, ay] = t(x0, y1), [bx, by] = t(x1, y0), cls = [], edges = [], blds = [], jobs = [];
+    for (let x = ax; x <= bx; x++) for (let y = ay; y <= by; y++) jobs.push([x, y]);
+    await Promise.all(jobs.slice(0, 9).map(async ([x, y]) => {
+      const Ls = await gsiTile(x, y); if (!Ls) return;
+      const toM = (X, Y, L) => { const gx = (x + X / L.extent) / n, gy = (y + Y / L.extent) / n; const lng = gx * 360 - 180, lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * gy))) * 180 / Math.PI; return [(lng - pt.lng) * kx, (lat - pt.lat) * ky]; };
+      const R = Ls.road, B = Ls.building;
+      if (R) for (const F of R.feats) {
+        const pr = mvtProps(R, F), code = +pr.ftCode;
+        if (code >= 2200 && code < 2300) { for (const l of mvtGeom(F)) edges.push(l.map(([a, b]) => toM(a, b, R))); continue; } // 道路縁（縮尺1/2500相当）
+        if (code < 2700 || code > 2799 || pr.rdCtg == null || pr.rnkWidth == null) continue; // 道路中心線
+        for (const l of mvtGeom(F)) cls.push({ ctg: +pr.rdCtg, w: +pr.rnkWidth, W: +pr.Width || 0, pts: l.map(([a, b]) => toM(a, b, R)) });
+      }
+      if (B) for (const F of B.feats) for (const ring of mvtGeom(F)) if (ring.length >= 4) blds.push(ring.map(([a, b]) => toM(a, b, B)));
+    }));
+    return { cls, edges, blds };
+  }
+  // 点(px,py)から向き(nx,ny)へ伸ばした線と線分の交点までの長さ（交わらなければ null）
+  function rayHit(px, py, nx, ny, ax, ay, bx, by) { const ex = bx - ax, ey = by - ay, den = nx * ey - ny * ex; if (Math.abs(den) < 1e-12) return null; const t = ((ax - px) * ey - (ay - py) * ex) / den, u = ((ax - px) * ny - (ay - py) * nx) / den; return u >= 0 && u <= 1 ? t : null; }
+  const rayAll = (px, py, nx, ny, lines, lo, hi) => { const ts = []; for (const e of lines) for (let i = 1; i < e.length; i++) { const t = rayHit(px, py, nx, ny, e[i - 1][0], e[i - 1][1], e[i][0], e[i][1]); if (t != null && t >= lo && t <= hi) ts.push(t); } return ts.sort((a, b) => a - b); };
+  // 道路の幅を、道路縁の間を測って出す（中心線の点 c と向き d から左右へ。5か所測って、近い値のまとまりの真ん中）
+  const W_RANGE = { 0: [0, 3], 1: [3, 5.5], 2: [5.5, 13], 3: [13, 19.5], 4: [19.5, 80] };
+  function edgeWidth(cx, cy, dx, dy, edges, w) {
+    if (!edges.length) return null;
+    const nx = -dy, ny = dx, ws = [];
+    for (const s of [-8, -4, 0, 4, 8]) {
+      const px = cx + dx * s, py = cy + dy * s; let tp = Infinity, tn = -Infinity;
+      for (const t of rayAll(px, py, nx, ny, edges, -40, 40)) { if (Math.abs(t) < 0.8) continue; if (t > 0) tp = Math.min(tp, t); else tn = Math.max(tn, t); }
+      if (isFinite(tp) && isFinite(tn)) ws.push(tp - tn);
+    }
+    if (!ws.length) return null;
+    ws.sort((a, b) => a - b);
+    let best = []; for (const v of ws) { const g = ws.filter(u => u >= v && u <= v + 1.5); if (g.length > best.length) best = g; }
+    const m = best[best.length >> 1], [lo, hi] = W_RANGE[w] || [0, 80], tol = best.length >= 2 ? [1.5, 3] : [0.5, 1.5];
+    return m >= lo - tol[0] && m <= hi + tol[1] ? Math.round(m * 10) / 10 : null;
+  }
+  const fmtW = m => (m >= 10 ? `約${Math.round(m)}m` : `約${(Math.round(m * 10) / 10).toFixed(1)}m`);
+
+  async function roadsNear(pt) {
+    const { cls: roads, edges, blds } = await gsiRoads(pt, -120, -120, 120, 120);
+    if (!roads.length) return null;
+    // 起点：所在地の点を含む建物があれば、その建物（中心から方位、外周から道路までの距離）。なければ点そのもの
+    //（住居表示の点は、建物の出入口＝前面道路の側に置かれていることが多い）
+    const hit = blds.find(r => inPoly(0, 0, r));
+    let ox = 0, oy = 0, ring = null;
+    if (hit) { const k = hit.length - 1; ox = hit.slice(0, k).reduce((a, q) => a + q[0], 0) / k; oy = hit.slice(0, k).reduce((a, q) => a + q[1], 0) / k; ring = hit; }
+    const verts = ring ? ring.slice(0, -1) : [[0, 0]];
+    const cands = [], kx = 111320 * Math.cos(pt.lat * Math.PI / 180), ky = 110540;
+    for (const r of roads) {
+      let bd = 1e9, cx = 0, cy = 0, gap = 1e9, seg = null;
+      for (let i = 1; i < r.pts.length; i++) {
+        const [ax, ay] = r.pts[i - 1], [bx, by2] = r.pts[i];
+        const [d, x2, y2] = segNear(ox, oy, ax, ay, bx, by2); if (d < bd) { bd = d; cx = x2; cy = y2; seg = [ax, ay, bx, by2]; }
+        for (const [vx, vy] of verts) { const [dv] = segNear(vx, vy, ax, ay, bx, by2); if (dv < gap) gap = dv; }
+      }
+      gap -= HALF_W[r.w] ?? 3; // 建物（または点）から道路の端までのおよその距離
+      if (gap > 18 || !seg) continue;
+      const ang = (Math.atan2(cx - ox, cy - oy) * 180 / Math.PI + 360) % 360, sec = Math.round(ang / 45) % 8;
+      const L = Math.hypot(seg[2] - seg[0], seg[3] - seg[1]) || 1;
+      cands.push({ dist: bd, gap, ang, sec, ctg: r.ctg, w: r.w, W: r.W, mx: cx, my: cy, dx: (seg[2] - seg[0]) / L, dy: (seg[3] - seg[1]) / L, cx: cx / kx + pt.lng, cy: cy / ky + pt.lat });
+    }
+    const by = ring ? "建物" : "所在地の点";
+    if (!cands.length) return { origin: by, roads: [] };
+    cands.sort((a, b) => a.gap - b.gap);
+    // 一番近い道路を前面道路とし、向きが60度以上違って建物のすぐそば（約6m以内）にある道路は角地・二方道路の候補として残す
+    const out = [cands[0]];
+    for (const c of cands.slice(1)) {
+      if (out.some(o => Math.min(Math.abs(o.ang - c.ang), 360 - Math.abs(o.ang - c.ang)) < 60)) continue;
+      if (c.gap > Math.max(6, out[0].gap + 3)) continue;
+      out.push(c); if (out.length >= 3) break;
+    }
+    return { origin: by, roads: out.map(c => {
+      const wm = edgeWidth(c.mx, c.my, c.dx, c.dy, edges, c.w); // 道路縁の間を測った幅（なければ地図の幅員値・幅員区分）
+      return { dir: DIRS[c.sec], ang: Math.round(c.ang), distM: Math.round(c.dist * 10) / 10, gapM: Math.max(0, Math.round(c.gap * 10) / 10), ctg: RD_CTG[c.ctg] || "道路", pub: c.ctg <= 3, w: c.w,
+        width: wm ? fmtW(wm) : c.W ? `約${c.W}m` : RNK_W[c.w] || "", widthM: wm || c.W || null, wBy: wm ? "edge" : c.W ? "attr" : "class", at: [c.cx, c.cy] };
+    }) };
+  }
+  // 道路の名前（OpenStreetMap）：国土地理院の道路の一番近い点から15m以内の道
+  function roadName(at, ways) {
+    if (!at || !ways?.length) return "";
+    const kx = 111320 * Math.cos(at[1] * Math.PI / 180), ky = 110540; let best = null, bd = 15;
+    for (const w of ways) for (let i = 1; i < w.pts.length; i++) { const [d] = segNear(0, 0, (w.pts[i - 1][0] - at[0]) * kx, (w.pts[i - 1][1] - at[1]) * ky, (w.pts[i][0] - at[0]) * kx, (w.pts[i][1] - at[1]) * ky); if (d < bd) { bd = d; best = w; } }
+    if (!best) return "";
+    const ref = best.ref && /trunk|primary/.test(best.hw) ? `国道${best.ref}号` : best.ref && /secondary|tertiary/.test(best.hw) ? `県道${best.ref}号` : "";
+    return [ref, best.name && !best.name.includes(ref) ? best.name : ""].filter(Boolean).join("・");
+  }
+
+  /* ---------- 登記所備付地図（法務省の地図XML。2024年4月公開分をAMXプロジェクトがPMTilesに変換したもの） ----------
+     対象の筆（登記簿の地番）の形から、間口・前面道路の方位と幅（道路敷の幅）・敷地の形・角地かどうかを測る。
+     公共座標の地図（地籍調査済みなど）がある地域だけ。沖縄県はほぼ全域が公共座標 */
+  const PM_URL = "https://data.source.coop/smartmaps/amx-2024-04/MojMap_amx_2024.pmtiles";
+  let pmHead = null; const pmLeaf = new Map(), pmTiles = new Map();
+  async function pmRange(off, len, ms = 20000) { const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), ms); try { const r = await fetch(PM_URL, { headers: { Range: `bytes=${off}-${off + len - 1}` }, signal: ctl.signal }); if (r.status !== 206) throw fail("http", `HTTP ${r.status}`); return await r.arrayBuffer(); } finally { clearTimeout(tm); } }
+  const gunzip = async ab => new Response(new Blob([ab]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+  function pmDir(ab) {
+    const b = new Uint8Array(ab); let p = 0;
+    const vi = () => { let r = 0, m = 1, c; do { c = b[p++]; r += (c & 0x7f) * m; m *= 128; } while (c >= 0x80); return r; };
+    const n = vi(), E = []; let id = 0;
+    for (let i = 0; i < n; i++) { id += vi(); E.push({ id, off: 0, len: 0, run: 1 }); }
+    for (const e of E) e.run = vi(); for (const e of E) e.len = vi();
+    for (let i = 0; i < n; i++) { const v = vi(); E[i].off = v === 0 && i > 0 ? E[i - 1].off + E[i - 1].len : v - 1; }
+    return E;
+  }
+  function pmFind(E, id) { let m = 0, n = E.length - 1; while (m <= n) { const k = (m + n) >> 1, c = id - E[k].id; if (c > 0) m = k + 1; else if (c < 0) n = k - 1; else return E[k]; } return n >= 0 && (E[n].run === 0 || id - E[n].id < E[n].run) ? E[n] : null; }
+  function pmTileId(z, x, y) { let acc = 0; for (let a = 0; a < z; a++) acc += 4 ** a; const N = 2 ** z; let d = 0; for (let s = N / 2; s >= 1; s /= 2) { const rx = (x & s) > 0 ? 1 : 0, ry = (y & s) > 0 ? 1 : 0; d += s * s * ((3 * rx) ^ ry); if (ry === 0) { if (rx === 1) { x = N - 1 - x; y = N - 1 - y; } const t = x; x = y; y = t; } } return acc + d; }
+  async function pmTile(z, x, y) {
+    if (!pmHead) pmHead = (async () => { const ab = await pmRange(0, 16384), dv = new DataView(ab), u = o => Number(dv.getBigUint64(o, true)); return { root: pmDir(await gunzip(ab.slice(u(8), u(8) + u(16)))), leaf: u(40), data: u(56) }; })().catch(e => { pmHead = null; throw e; });
+    const h = await pmHead, id = pmTileId(z, x, y); let E = h.root;
+    for (let depth = 0; depth < 4; depth++) {
+      const e = pmFind(E, id); if (!e) return null;
+      if (e.run > 0) return gunzip(await pmRange(h.data + e.off, e.len));
+      const k = h.leaf + e.off; if (!pmLeaf.has(k)) pmLeaf.set(k, pmRange(k, e.len).then(gunzip).then(pmDir).catch(err => { pmLeaf.delete(k); throw err; }));
+      E = await pmLeaf.get(k);
+    }
+    return null;
+  }
+  // 町名・丁目・地番の書き方をそろえる（「那覇市前島三丁目」「那覇市_前島_３丁目__」→ 前島・3、「24番3」→ 24-3）
+  const KN = { 〇: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  const kan = s => { if (/^\d+$/.test(s)) return +s; let v = 0, cur = 0; for (const ch of s) { if (ch === "十") { v += (cur || 1) * 10; cur = 0; } else cur = KN[ch] ?? 0; } return v + cur; };
+  function townKey(s) {
+    let t = String(s || "").normalize("NFKC").replace(/\s/g, "").replace(/^沖縄県/, "");
+    if (t.includes("_")) { const [, oaza = "", ch = ""] = t.split("_"); return { oaza: oaza.replace(/^大?字/, ""), ch: ch ? kan(ch.replace(/丁目$/, "")) : 0 }; }
+    t = t.replace(/^.*?郡/, "").replace(/^.+?[市町村](?=.)/, "");
+    const m = t.match(/^(.*?)([〇一二三四五六七八九十\d]+)丁目/);
+    return m ? { oaza: m[1].replace(/^大?字/, ""), ch: kan(m[2]) } : { oaza: t.replace(/^大?字/, ""), ch: 0 };
+  }
+  const lotKey = s => String(s || "").normalize("NFKC").replace(/\s/g, "").replace(/番地?$/, "").replace(/番地?/, "-").replace(/-$/, "");
+  const sameTown = (a, b) => !!(a.oaza && b.oaza && (a.oaza === b.oaza || a.oaza.endsWith(b.oaza) || b.oaza.endsWith(a.oaza)) && (a.ch || 0) === (b.ch || 0));
+  const roadNo = no => /^道|^里道|^赤道|^公道/.test(no), narrowNo = no => /長狭物|^無地番|^番外/.test(no), waterNo = no => /^水|^河|^川|^海|^溝|^堀/.test(no);
+  // 線分を [0,E]×[0,E] に切り取る（隣のタイルと重なる部分を二重に数えないため）
+  function clipSeg(ax, ay, bx, by, E) {
+    let t0 = 0, t1 = 1; const dx = bx - ax, dy = by - ay;
+    for (const [p, q] of [[-dx, ax], [dx, E - ax], [-dy, ay], [dy, E - ay]]) { if (p === 0) { if (q < 0) return null; continue; } const r = q / p; if (p < 0) { if (r > t1) return null; if (r > t0) t0 = r; } else { if (r < t0) return null; if (r < t1) t1 = r; } }
+    return t1 - t0 > 1e-9 ? [ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy] : null;
+  }
+  const ringArea = r => { let a = 0; for (let i = 1; i < r.length; i++) a += r[i - 1][0] * r[i][1] - r[i][0] * r[i - 1][1]; return Math.abs(a) / 2; };
+  const ringLen = r => { let l = 0; for (let i = 1; i < r.length; i++) l += Math.hypot(r[i][0] - r[i - 1][0], r[i][1] - r[i - 1][1]); return l; };
+
+  async function parcels(pt, lots) {
+    const want = (lots || []).map(l => ({ town: townKey(l.town), no: lotKey(l.lot) })).filter(l => l.no && /^\d/.test(l.no));
+    if (!want.length || typeof DecompressionStream === "undefined") return null;
+    const z = 16, N = 2 ** z, kx = 111320 * Math.cos(pt.lat * Math.PI / 180), ky = 110540;
+    const M = (x, y, X, Y, E) => { const gx = (x + X / E) / N, gy = (y + Y / E) / N, lng = gx * 360 - 180, lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * gy))) * 180 / Math.PI; return [(lng - pt.lng) * kx, (lat - pt.lat) * ky]; };
+    const loaded = new Map();
+    const load = (x, y) => { const k = `${x}/${y}`; if (!loaded.has(k)) loaded.set(k, (async () => {
+      let ab = pmTiles.get(k); if (!ab) { ab = await pmTile(z, x, y); if (ab) { pmTiles.set(k, ab); while (pmTiles.size > 24) pmTiles.delete(pmTiles.keys().next().value); } } if (!ab) return [];
+      const L = mvtDecode(ab).fude; if (!L) return []; const E = L.extent;
+      return L.feats.map(F => {
+        const pr = mvtProps(L, F), rings = mvtGeom(F).filter(r => r.length >= 4), segs = [];
+        for (const r of rings) for (let i = 1; i < r.length; i++) { const c = clipSeg(r[i - 1][0], r[i - 1][1], r[i][0], r[i][1], E); if (c) segs.push([...M(x, y, c[0], c[1], E), ...M(x, y, c[2], c[3], E)]); }
+        const mr = rings.map(r => r.map(([a, b]) => M(x, y, a, b, E))), xs = mr.flat().map(q => q[0]), ys = mr.flat().map(q => q[1]);
+        return { no: String(pr["地番"] || ""), dk: String(pr["地番区域"] || ""), pr, rings: mr, segs, bb: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] };
+      });
+    })().catch(() => [])); return loaded.get(k); };
+    const tileOf = (mx, my) => tileXY({ lng: pt.lng + mx / kx, lat: pt.lat + my / ky }, z).map(Math.floor);
+    const loadBox = async (x0, y0, x1, y1) => { const [ax, ay] = tileOf(x0, y1), [bx, by] = tileOf(x1, y0), ps = []; for (let x = ax; x <= bx; x++) for (let y = ay; y <= by; y++) ps.push([x, y]); return (await Promise.all(ps.slice(0, 9).map(([x, y]) => load(x, y)))).flat(); };
+    const isOurs = f => want.some(w => w.no === f.no && sameTown(w.town, townKey(f.dk)));
+    const nWant = new Set(want.map(w => w.no)).size;
+    // 1) 所在地の点のまわり（約150m）から対象の筆を探す。そろわなければ約450mまで広げる
+    let all = await loadBox(-150, -150, 150, 150), subj = all.filter(isOurs);
+    if (new Set(subj.map(f => f.no)).size < nWant) { all = await loadBox(-450, -450, 450, 450); subj = all.filter(isOurs); }
+    if (!subj.length) return { ok: false, found: [], missing: [...new Set(want.map(w => w.no))], nTiles: loaded.size };
+    // 2) 対象地とまわり60mを読む（筆がタイルの境目にかかっているとき）
+    const sb = [Math.min(...subj.map(f => f.bb[0])), Math.min(...subj.map(f => f.bb[1])), Math.max(...subj.map(f => f.bb[2])), Math.max(...subj.map(f => f.bb[3]))];
+    if (sb[2] - sb[0] > 600 || sb[3] - sb[1] > 600) return { ok: false, found: [...new Set(subj.map(f => f.no))], missing: [], tooBig: true };
+    const [lots2, G] = await Promise.all([loadBox(sb[0] - 60, sb[1] - 60, sb[2] + 60, sb[3] + 60), gsiRoads(pt, sb[0] - 60, sb[1] - 60, sb[2] + 60, sb[3] + 60).catch(() => ({ cls: [], edges: [] }))]);
+    all = lots2; subj = all.filter(isOurs);
+    const others = all.filter(f => !isOurs(f));
+    const inF = (f, x, y) => x >= f.bb[0] && x <= f.bb[2] && y >= f.bb[1] && y <= f.bb[3] && f.rings.filter(r => inPoly(x, y, r)).length % 2 === 1;
+    const inSubj = (x, y) => subj.some(f => inF(f, x, y));
+    const whoAt = (x, y) => others.find(f => inF(f, x, y)) || null;
+    // 3) 対象地の外周（対象の筆どうしが接する線は除く）
+    const ext = [];
+    for (const f of subj) for (const [ax, ay, bx, by] of f.segs) {
+      const L = Math.hypot(bx - ax, by - ay); if (L < 0.05) continue;
+      const nx = -(by - ay) / L, ny = (bx - ax) / L, mx = (ax + bx) / 2, my = (ay + by) / 2;
+      const l = inSubj(mx + nx * 0.6, my + ny * 0.6), r = inSubj(mx - nx * 0.6, my - ny * 0.6);
+      if (l === r) continue;
+      const s = l ? 1 : -1;
+      ext.push({ ax, ay, bx, by, L, mx, my, ox: -s * nx, oy: -s * ny, ccw: l });
+    }
+    const found = [...new Set(subj.map(f => f.no))], missing = [...new Set(want.map(w => w.no))].filter(n => !found.includes(n));
+    if (!ext.length) return { ok: false, found, missing };
+    // 面積（内側を左にそろえて足し合わせる）・形（最小の外接長方形に対する割合）・中心
+    let a2 = 0, cxs = 0, cys = 0, Ls = 0;
+    for (const e of ext) { a2 += e.ccw ? e.ax * e.by - e.bx * e.ay : e.bx * e.ay - e.ax * e.by; cxs += e.mx * e.L; cys += e.my * e.L; Ls += e.L; }
+    const area = Math.abs(a2) / 2, V = ext.flatMap(e => [[e.ax, e.ay], [e.bx, e.by]]);
+    let rect = Infinity;
+    for (const e of ext) { if (e.L < 1) continue; const c = (e.bx - e.ax) / e.L, s = (e.by - e.ay) / e.L; let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9; for (const [x, y] of V) { const u = x * c + y * s, v = -x * s + y * c; u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v); } rect = Math.min(rect, (u1 - u0) * (v1 - v0)); }
+    // 4) 外周の線ごとに、外側が何かを見る：地番のない道路（道・長狭物・無地番）／地番のある道路（国土地理院の道路と重なる細長い筆）／隣地／水路
+    const hasEdges = G.edges.length > 0;
+    const clInside = f => { let n = 0; for (const c of G.cls) for (let i = 1; i < c.pts.length; i++) { const [ax, ay] = c.pts[i - 1], [bx, by] = c.pts[i], L = Math.hypot(bx - ax, by - ay); for (let t = 0; t <= L; t += 1) if (inF(f, ax + (bx - ax) * t / L, ay + (by - ay) * t / L)) n++; } return n; };
+    // 筆の細さ（同じ面積・周長の長方形の短い辺≒幅）と細長さ（長い辺÷短い辺）
+    const shapeOf = f => { const r = f.rings.reduce((m, x) => (ringArea(x) > ringArea(m) ? x : m), f.rings[0]); const a = ringArea(r), p = ringLen(r); if (!p) return { w: 99, el: 1 }; const h = p / 4, d = Math.sqrt(Math.max(0, h * h - a)); return { w: h - d || 2 * a / p, el: (h + d) / Math.max(0.1, h - d) }; };
+    const nbCache = new Map();
+    // 地番のある道路の筆：国土地理院の道路中心線が中を通る細長い筆（幅30m以内・長さが幅の3倍以上、または幅12m以内）
+    const roadLot = (f, phys) => { if (!nbCache.has(f)) { const sh = shapeOf(f), c = clInside(f) >= 3; nbCache.set(f, { c, sh }); } const { c, sh } = nbCache.get(f); return (c && sh.w <= 30 && sh.el >= 3) || (c && sh.w <= 12) || (!!phys && sh.w <= 12); };
+    for (const e of ext) {
+      const f = whoAt(e.mx + e.ox * 0.8, e.my + e.oy * 0.8); e.nb = f;
+      // 国土地理院の道路縁：境界のすぐ外（3m以内）から道路が始まり、その先にもう一方の道路縁があるか
+      const ts = rayAll(e.mx, e.my, e.ox, e.oy, G.edges, -2.5, 50), t1 = ts[0];
+      const t2 = t1 != null && t1 <= 3 ? ts.find(t => t >= t1 + 2 && t <= t1 + 45) : undefined;
+      e.physW = t2 != null ? t2 - Math.max(0, t1) : null;
+      const tc = rayAll(e.mx, e.my, e.ox, e.oy, G.cls.map(c => c.pts), -2, 45)[0]; e.tc = tc ?? null;
+      const no = f?.no || "";
+      e.kind = !f ? "gap" : roadNo(no) ? "road" : waterNo(no) ? "water" : narrowNo(no) || !/^\d/.test(no) ? "narrow" : "lot";
+      e.front = e.kind === "road" ? true
+        : e.kind === "narrow" ? (e.physW != null || (e.tc != null && e.tc <= 25) || !hasEdges)
+        : e.kind === "gap" ? (e.physW != null || (e.tc != null && e.tc <= 20))
+        : e.kind === "lot" ? roadLot(f, e.physW != null) : false;
+    }
+    // 道路の幅（道路敷）：外周から外向きに進み、向かい側の地番のある土地・水路に当たるまで（地番のある道路の筆は、その筆を出るまで）
+    const across = (x, y, ox, oy, own) => { for (let t = 0.3; t <= 60; t += 0.2) { const qx = x + ox * t, qy = y + oy * t; if (inSubj(qx, qy)) return null; const f = whoAt(qx, qy); if (own ? f !== own && !(f && (roadNo(f.no) || narrowNo(f.no) || roadLot(f))) : f && (/^\d/.test(f.no) ? !roadLot(f) : waterNo(f.no))) return t; } return null; };
+    // 5) 向き（30度以内）でまとめる
+    const cl = [];
+    for (const e of ext.filter(e => e.front).sort((a, b) => b.L - a.L)) {
+      const ang = (Math.atan2(e.ox, e.oy) * 180 / Math.PI + 360) % 360;
+      const c = cl.find(c => Math.min(Math.abs(c.ang - ang), 360 - Math.abs(c.ang - ang)) < 30);
+      if (c) { c.es.push(e); c.len += e.L; } else cl.push({ ang, es: [e], len: e.L });
+    }
+    const med = a => (a.length ? a.slice().sort((x, y) => x - y)[a.length >> 1] : null), r1 = v => (v == null ? null : Math.round(v * 10) / 10);
+    const fronts = cl.filter(c => c.len >= 2).map(c => {
+      const big = c.es[0], lw = [], pw = [];
+      for (const e of c.es.slice(0, 3)) {
+        for (const k of e.L >= 4 ? [0.25, 0.5, 0.75] : [0.5]) { const w = across(e.ax + (e.bx - e.ax) * k, e.ay + (e.by - e.ay) * k, e.ox, e.oy, e.kind === "lot" ? e.nb : null); if (w) lw.push(w); }
+        if (e.physW) pw.push(e.physW);
+      }
+      const legal = med(lw), phys = med(pw), kinds = [...new Set(c.es.map(e => e.kind))];
+      const kind = kinds.includes("road") ? "road" : kinds.includes("narrow") ? "narrow" : kinds.includes("gap") ? "gap" : "lot";
+      // 地番のない道路は筆の幅（道路敷）、地番のある道路は道路縁の間（現況）を主に使う
+      const widthM = kind === "lot" ? (phys ?? legal) : (legal != null && legal <= 45 ? legal : phys);
+      const w = widthM || 6, at = [pt.lng + (big.mx + big.ox * w / 2) / kx, pt.lat + (big.my + big.oy * w / 2) / ky];
+      // 国土地理院の道路中心線のうち、間口の前（道路の中）を通るもの
+      let road = null, bd = Math.max(8, w / 2 + 6);
+      for (const g of G.cls) for (let i = 1; i < g.pts.length; i++) { const [d] = segNear(big.mx + big.ox * w / 2, big.my + big.oy * w / 2, g.pts[i - 1][0], g.pts[i - 1][1], g.pts[i][0], g.pts[i][1]); if (d < bd) { bd = d; road = g; } }
+      const pub = kind !== "lot" ? true : !!road && road.ctg <= 2;
+      return { dir: DIRS[Math.round(c.ang / 45) % 8], ang: Math.round(c.ang), len: r1(c.len), widthM: r1(widthM), legalW: r1(legal), physW: r1(phys), wSpread: lw.length > 1 ? r1(Math.max(...lw) - Math.min(...lw)) : 0,
+        kind, pub, ctg: road ? RD_CTG[road.ctg] || "道路" : "", w: road ? road.w : null, nbNo: big.nb?.no || "", at };
+    }).sort((a, b) => b.len - a.len);
+    const big = fronts.filter(f => f.len >= 3);
+    let corner = "";
+    if (big.length >= 2) { const d = Math.min(Math.abs(big[0].ang - big[1].ang), 360 - Math.abs(big[0].ang - big[1].ang)); corner = big.length >= 3 ? "三方道路" : d >= 150 ? "二方道路" : d >= 50 ? "角地" : ""; }
+    const ratio = rect < Infinity ? area / rect : 0, p0 = subj[0].pr;
+    return { ok: !!fronts.length && !missing.length, found, missing, area: Math.round(area * 100) / 100, rectRatio: Math.round(ratio * 100) / 100, shape: ratio >= 0.93 ? "整形地" : ratio >= 0.82 ? "ほぼ整形地" : "不整形地", corner, fronts,
+      center: { lat: pt.lat + (cys / Ls) / ky, lng: pt.lng + (cxs / Ls) / kx }, map: { name: p0["地図名"] || "", scale: p0["縮尺分母"] || "", acc: p0["精度区分"] || "", crs: p0["座標系"] || "" }, gsi: hasEdges };
+  }
+
+  /* ---------- 学校区（国土数値情報の小学校区・中学校区。2023年度版、なければ2021年度版） ---------- */
+  const GAKKU = [
+    { k: "elem", urls: ["https://kenzkenz3.xsrv.jp/syogakko/gakku/r0502/{z}/{x}/{y}.mvt", "https://kenzkenz.github.io/syougaku/{z}/{x}/{y}.mvt"], name: "A27_004", owner: "A27_002", addr: "A27_005" },
+    { k: "junior", urls: ["https://kenzkenz3.xsrv.jp/tyugakko/gakku/r0502/{z}/{x}/{y}.mvt", "https://kenzkenz.github.io/tyuugaku/{z}/{x}/{y}.mvt"], name: "A32_004", owner: "A32_002", addr: "A32_005" },
+  ];
+  async function schoolDistricts(pt) {
+    const z = 14, [fx, fy] = tileXY(pt, z), tx = Math.floor(fx), ty = Math.floor(fy);
+    const mPer = 156543.03392 * Math.cos(pt.lat * Math.PI / 180) / 2 ** z * 256; // タイル1枚の幅（m）
+    const out = { ver: "" };
+    await Promise.all(GAKKU.map(async g => {
+      for (const [i, u] of g.urls.entries()) {
+        let ab; try { ab = await getBuf(u.replace("{z}", z).replace("{x}", tx).replace("{y}", ty), 12000); } catch { continue; }
+        let Ls; try { Ls = mvtDecode(ab); } catch { try { Ls = mvtDecode(await gunzip(ab)); } catch { continue; } }
+        for (const L of Object.values(Ls)) {
+          const E = L.extent, px = (fx - tx) * E, py = (fy - ty) * E, mu = mPer / E;
+          for (const F of L.feats) {
+            const rings = mvtGeom(F).filter(r => r.length > 3);
+            if (rings.filter(r => inPoly(px, py, r)).length % 2 !== 1) continue;
+            const pr = mvtProps(L, F); if (!pr[g.name]) continue;
+            let edge = Infinity; // 通学区域の境目までの距離（タイルの切れ目は数えない）
+            for (const r of rings) for (let j = 1; j < r.length; j++) { const [ax, ay] = r[j - 1], [bx, by] = r[j]; if ([ax, bx].every(v => v <= 0) || [ax, bx].every(v => v >= E) || [ay, by].every(v => v <= 0) || [ay, by].every(v => v >= E)) continue; edge = Math.min(edge, segNear(px, py, ax, ay, bx, by)[0] * mu); }
+            out[g.k] = { name: String(pr[g.name]), owner: String(pr[g.owner] || ""), addr: String(pr[g.addr] || ""), edgeM: isFinite(edge) ? Math.round(edge) : null };
+            out.ver = out.ver || (i === 0 ? "2023年度" : "2021年度");
+            break;
+          }
+          if (out[g.k]) break;
+        }
+        if (out[g.k]) break;
+      }
+    }));
+    return out.elem || out.junior ? out : null;
+  }
+
+  /* ---------- 航空写真（国土地理院・真上から・上が北）に、所在地の印・10mの格子・20mの縮尺を描く（AIで道路の幅・間口を測るため） ---------- */
+  async function aerialImage(pt, size = 640, z = 18) {
+    const [fx, fy] = tileXY(pt, z), px = fx * 256, py = fy * 256, x0 = px - size / 2, y0 = py - size / 2;
+    const cv = document.createElement("canvas"); cv.width = cv.height = size; const g = cv.getContext("2d");
+    g.fillStyle = "#777"; g.fillRect(0, 0, size, size);
+    let got = 0;
+    for (let tx = Math.floor(x0 / 256); tx <= Math.floor((x0 + size) / 256); tx++) for (let ty = Math.floor(y0 / 256); ty <= Math.floor((y0 + size) / 256); ty++) {
+      try { const bm = await createImageBitmap(new Blob([await getBuf(`https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/${z}/${tx}/${ty}.jpg`, 12000)], { type: "image/jpeg" })); g.drawImage(bm, tx * 256 - x0, ty * 256 - y0); got++; } catch { /* 欠けたタイルは灰色のまま */ }
+    }
+    if (!got) throw fail("aerial");
+    const res = 156543.03392 * Math.cos(pt.lat * Math.PI / 180) / 2 ** z, step = 10 / res; // 1ピクセルあたりのメートル
+    g.strokeStyle = "rgba(0,255,255,.45)"; g.lineWidth = 1;
+    for (let v = size / 2 % step; v < size; v += step) { g.beginPath(); g.moveTo(v, 0); g.lineTo(v, size); g.stroke(); g.beginPath(); g.moveTo(0, v); g.lineTo(size, v); g.stroke(); }
+    g.strokeStyle = "#ff2a2a"; g.lineWidth = 3; g.beginPath(); g.arc(size / 2, size / 2, 9, 0, Math.PI * 2); g.stroke();
+    const bar = 20 / res; g.fillStyle = "#fff"; g.strokeStyle = "#000"; g.lineWidth = 3;
+    g.strokeRect(16, size - 26, bar, 8); g.fillRect(16, size - 26, bar, 8);
+    g.font = "bold 16px sans-serif"; g.lineWidth = 4; g.strokeText("20m", 20 + bar, size - 16); g.fillText("20m", 20 + bar, size - 16);
+    g.strokeText("N↑", 12, 24); g.fillText("N↑", 12, 24);
+    const blob = await new Promise(r => cv.toBlob(r, "image/jpeg", 0.88));
+    return { blob, res, size };
+  }
+
+  window.Near = { geocode, elevation, facilities, walkRoutes, overpass, roadsNear, roadName, aerialImage, parcels, schoolDistricts, fmtW, townKey, lotKey, dist, walkMin, CATS: CATS.map(c => c.cat) };
 })();
 
 </script>
 <script data-app="app.js">/* app.js */
 /* 大央ハウジング 物件資料メーカー */
 "use strict";
-const APP_VERSION = "2026.11.27-1";
+const APP_VERSION = "2026.11.30-1";
 const WEB_URL = "https://md19880822-afk.github.io/daio-bukken/"; // Web版（リンクで使う版）の置き場
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -4247,7 +4618,7 @@ const EMPTY = () => ({
 });
 const S = {
   d: EMPTY(), unc: new Set(), src: {}, notes: {}, questions: [],
-  facts: null, site: null, sources: [], internal: "", research: null,
+  facts: null, site: null, sources: [], internal: "", research: null, loc: null, geoCorner: false,
   co: loadCo(), reg: [], report: null, maps: [], photos: [], docs: [], docRank: {},
   sample: false, busy: false
 };
@@ -4279,7 +4650,7 @@ function renderAiChip() {
   const web = AI.fn && AI.lim?.web, wn = $("#webNote"), on = $("#webOnNote");
   if (wn && web) wn.textContent = "自動作成のときに、AIがネット検索で地域の特徴・開発・学校区を出典つきで調べます（ここでの手作業は不要です）。Claude のチャットで調べた結果を足したいときだけ使ってください。";
   if (!STANDALONE && $("#webOn")) { $("#webOn").checked = false; $("#webOn").disabled = true; }
-  if (on) on.textContent = !STANDALONE ? "（Web版・パソコン版で使えます。claude.ai版からは外部の地図サービスに接続できません）" : web ? "（地図で周辺の施設・徒歩の道のり・標高を調べ〔無料〕、AIがネット検索で地域の情報・学校区を調べます〔1件あたり約25円〕）" : "（周辺の施設・徒歩の道のり・標高を地図で調べます。無料）";
+  if (on) on.textContent = !STANDALONE ? "（Web版・パソコン版で使えます。claude.ai版からは外部の地図サービスに接続できません）" : web ? "（地図で周辺の施設・徒歩の道のり・前面道路と間口・学校区・標高を調べ〔無料〕、AIがネット検索で地域の情報・景観などを調べます〔1件あたり約25円〕）" : "（周辺の施設・徒歩の道のり・前面道路と間口・学校区・標高を地図で調べます。無料）";
 }
 const ERR = {
   not_granted: "AIの利用が許可されていません（確認画面で「許可」を選ぶと使えます）",
@@ -4545,9 +4916,10 @@ function applyZoningFromMaps() {
 }
 
 /* ---------- ファイル振り分け ---------- */
-const MAP_KEYS = [["販売図面", "販売図面"], ["マイソク", "販売図面"], ["チラシ", "販売図面"], ["広域", "広域地図"], ["拡大", "拡大地図"], ["住宅地図", "拡大地図"], ["ゼンリン", "拡大地図"], ["詳細図", "拡大地図"], ["航空", "航空写真"], ["公図", "公図"], ["地積", "地積測量図"], ["用途", "用途地域図"], ["都市計画", "用途地域図"], ["案内図", "広域地図"], ["地図", "地図"]];
+const MAP_KEYS = [["販売図面", "販売図面"], ["マイソク", "販売図面"], ["チラシ", "販売図面"], ["広域", "広域地図"], ["拡大", "拡大地図"], ["住宅地図", "拡大地図"], ["ゼンリン", "拡大地図"], ["詳細図", "拡大地図"], ["航空", "航空写真"], ["マップル", "航空写真"], ["MAPPLE", "航空写真"], ["Mapple", "航空写真"], ["mapple", "航空写真"], ["公図", "公図"], ["地積", "地積測量図"], ["用途", "用途地域図"], ["都市計画", "用途地域図"], ["案内図", "広域地図"], ["地図", "地図"]];
 const MAP_LABELS = ["広域地図", "拡大地図", "公図", "航空写真", "用途地域図", "地積測量図", "建物図面", "間取り図", "地図", "書類", "販売図面", "その他", "未分類"];
 const DOC_LABELS = ["書類", "販売図面", "その他", "未分類"]; // 地図の枠を付けず、1ページにそのまま載せる資料
+const PH_TYPES = ["物件写真", "航空写真", "広域地図", "拡大地図", "公図", "地積測量図", "建物図面", "間取り図", "用途地域図", "販売図面", "書類", "その他"]; // 写真の欄で選べる種類
 const isDocLabel = l => DOC_LABELS.includes(l);
 const attName = m => (m.title ? m.title : m.label === "未分類" ? "未分類の資料" : m.label);
 // 文字のあるPDFは、書いてある言葉から種類を推定する（地図・図面の言葉を先に見る）
@@ -4952,7 +5324,7 @@ ${cap.join("\n")}
 
 {"address":"調査対象住所",
 "price":{"souteiMan":売買想定価格を万円単位の数値で,"sekisanYen":積算価格を円の数値で,"landUnitYen":土地の㎡単価(円)},
-"spec":{"landM2":土地面積,"bldgM2":建物面積,"structure":"構造","zoning":"用途地域","kenpei":"80%","yoseki":"400%","ageYears":築年数},
+"spec":{"landM2":土地面積,"bldgM2":建物面積,"structure":"構造","zoning":"用途地域","kenpei":"80%","yoseki":"400%","bouka":"防火地域・準防火地域・指定なし（用途地域のページに書いてあれば）","keikan":"景観計画区域など（書いてあれば）","ageYears":築年数},
 "stations":[{"line":"ゆいレール","name":"美栄橋","m":455}],
 "busStops":[{"name":"とまりん前","m":35,"operators":["那覇バス"],"routes":["松川新都心線"]}],
 "nearest":[{"genre":"スーパー","name":"店名","m":270}],
@@ -5000,19 +5372,27 @@ async function pctGridImage(m, maxSide = 1800) {
 }
 async function aiSite() {
   const kozu = S.maps.find(m => m.kind === "kozu" && m.ptScale), kozuNoScale = kozu ? null : S.maps.find(m => normLabel(m.label) === "公図");
-  const others = S.maps.filter(m => m !== kozu && m !== kozuNoScale && /広域|拡大|住宅|航空|用途|地積|公図/.test(m.label)).slice(0, 4);
-  if (!kozu && !kozuNoScale && !others.length) throw { code: "no_maps" };
+  const others = S.maps.filter(m => m !== kozu && m !== kozuNoScale && m.include !== false && !m.sheet && /広域|拡大|住宅|航空|用途|地積|公図/.test(m.label)).slice(0, 4);
+  // 航空写真（国土地理院）：公図がなくても道路の幅・間口を概算できるように、所在地の印と10mの格子を入れて送る（Web版・パソコン版）
+  const L = await ensureLoc().catch(() => null);
+  let aerial = null; if (L?.geo && AI.lim?.images) { try { aerial = await Near.aerialImage(L.geo); } catch { aerial = null; } }
+  if (!kozu && !kozuNoScale && !others.length && !aerial) throw { code: "no_maps" };
+  S.siteFrom = !kozu && !kozuNoScale && !others.some(m => /公図|地積/.test(m.label)) ? "aerial" : "map";
   const imgs = [], cap = [];
   if (kozuNoScale) { imgs.push(await pctGridImage(kozuNoScale)); cap.push(`${imgs.length}枚目＝公図（縮尺が分からないため、位置を答える目盛りを重ねたもの。左上が(0,0)、右下が(100,100)。赤線は10ごと）`); S.siteCalib = { w: kozuNoScale.w, h: kozuNoScale.h }; } else S.siteCalib = null;
   if (kozu) { imgs.push(await gridImage(kozu)); cap.push(`${imgs.length}枚目＝登記所の地図（公図）に格子を重ねたもの。図の上が北。青線＝5m間隔、赤線＝10m間隔（図面縮尺 1/${kozu.den || 500} を前提に描画）。図面下の縮尺欄が 1/${kozu.den || 500} でなければ、その比で補正（例: 1/600 なら1マス6m）`); }
   for (const m of others) { imgs.push(await shrink(m.url, 1500, 0.86)); cap.push(`${imgs.length}枚目＝${m.label}`); }
+  if (aerial) { imgs.push(aerial.blob); cap.push(`${imgs.length}枚目＝航空写真（国土地理院・真上から撮影・上が北）。中央の赤い円が所在地（住居表示）の位置で、建物の出入口付近のことが多い。水色の格子は10m間隔（1ピクセル約${aerial.res.toFixed(2)}m）、左下の白い線が20m`); }
+  const geoRoads = L?.roads?.roads?.length ? L.roads.roads.map(r => `${r.dir}側に${r.ctg}（幅員 ${r.width}${r.wBy === "edge" ? "＝地図の道路の端から端までを測った値" : r.wBy === "attr" ? "＝地図の幅員値" : "＝幅員区分"}・所在地の点から道路の中心まで約${r.distM}m）`).join("／") : "";
   const { lands } = regParsed();
   const lots = lands.length ? lands.map(l => `${l.lot}（${l.area}㎡）`).join("、") : (S.d.addrReg || "不明");
   const prompt = `あなたは不動産の現地調査担当です。添付の図面から、対象地の前面道路と間口を読み取ってください。
 ${cap.join("\n")}
 ■対象地の地番: ${lots}（登記簿より。合計 ${S.d.areaKobo || "?"}㎡）
 ■所在地: ${S.d.addrReg || ""}${S.d.addrDisp ? "／住居表示 " + S.d.addrDisp : ""}
-■求めること
+■国土地理院の道路データ（参考。道路分類は正確。幅員が「道路の端から端までを測った値」なら、図面に幅員の数字が書かれていない限りそれを使う。方位は所在地の点から見た向き）: ${geoRoads || "なし"}
+${aerial ? `■航空写真の使い方: 公図があれば公図で間口を測り、航空写真は道路の幅と向きの確認に使う。公図がなければ航空写真の格子を数えて、道路の幅（向かい側の敷地の境界まで。歩道を含む）と、対象地が道路に接する長さ（塀・建物・駐車場の区切りから敷地の範囲を推定。敷地の広さは登記簿の合計面積に合うもの）を概算し、confidence は「低」か「中」にする。
+` : ""}■求めること
 1. 対象地（上記の筆の集まり全体）が接する道路。地番の付いていない帯状の部分が道路。対象地から見た方位（北/北東/東/南東/南/南西/西/北西）、幅員（対象地の境界から向かい側の境界まで、m・小数1桁）、道路に接する長さ＝間口（m・小数1桁）。複数あればすべて。格子のマス目を数えて測ること。
 2. 敷地の形（整形地／ほぼ整形地／不整形地）と、角地かどうか。
 3. 用途地域図があれば、対象地の位置にかかる防火指定（防火地域／準防火地域／指定なし）を凡例の模様から判断。
@@ -5294,7 +5674,7 @@ function ensureDocsFromMaps() {
 
 const DOC_FIELDS = { name: "物件名", addrReg: "所在地（登記簿上）", addrDisp: "住居表示", gakku: "学校区", chimoku: "地目", genkyo: "現況", kenri: "権利", kyokai: "境界", areaKobo: "公簿面積", areaJissoku: "実測面積", road: "道路", frontage: "間口", built: "築年月", kensa: "検査済", denki: "電気", josui: "上水道", gas: "ガス", gesui: "下水道", zoning: "用途地域", kenpei: "建ぺい率", yoseki: "容積率", bouka: "防火指定", keikan: "景観条例", other: "その他の法令制限", zoning2: "用途地域②", kenpei2: "建ぺい率②", yoseki2: "容積率②", price: "価格" };
 const DEFAULTS = EMPTY();
-const SRC_RANK = { manual: 100, reg: 90, memo: 85, map: 70, web: 62, rep: 60, near: 58, ai: 55 };
+const SRC_RANK = { manual: 100, reg: 90, memo: 85, map: 70, web: 62, rep: 60, near: 58, ai: 55, rule: 40 };
 const DOC_RANK = { 高: 80, 中: 65, 低: 50 };
 // 今の値がどれだけ確かか（手入力・登記簿は強く、物件レポートやAIの推定は弱い。何も入っていなければ0）
 function srcRank(k) {
@@ -5525,7 +5905,7 @@ const RULE_LABELS = [
   ["bArea", ["延床面積", "延べ床面積", "建物面積", "専有面積", "床面積"]],
   ["bStructure", ["建物構造", "構造"]], ["bKind", ["建物種類", "物件種目", "種目", "種類"]],
   ["built", ["築年月日", "築年月", "建築年月", "完成年月", "新築年月", "建築時期"]],
-  ["zoning", ["用途地域"]], ["kenpei", ["建ぺい率", "建蔽率", "建ペい率"]], ["yoseki", ["容積率"]], ["bouka", ["防火指定", "防火・準防火地域", "防火地域"]],
+  ["zoning", ["用途地域"]], ["kenpei", ["建ぺい率", "建蔽率", "建ペい率", "建ペイ率", "建坪率"]], ["yoseki", ["容積率"]], ["bouka", ["防火指定", "防火・準防火地域", "防火地域"]], ["keikan", ["景観条例", "景観計画"]],
   ["chimoku", ["地目"]], ["kenri", ["土地権利", "土地の権利", "権利形態", "権利"]], ["genkyo", ["現況"]], ["kyokai", ["境界確定", "境界"]], ["kensa", ["検査済証"]],
   ["road", ["前面道路", "接道状況", "接道", "道路"]], ["josui", ["上水道", "水道"]], ["gesui", ["下水道", "下水", "排水"]], ["gas", ["ガス"]], ["denki", ["電気"]], ["setsubi", ["設備"]],
   ["elem", ["小学校区", "小学校"]], ["junior", ["中学校区", "中学校"]], ["gakku", ["学校区", "学区"]],
@@ -5588,10 +5968,21 @@ function ruleDoc(doc) {
   const bl = g.bArea || g.bStructure ? [{ no: "", kind: g.bKind && g.bKind.length <= 12 ? g.bKind : "", structure: String(g.bStructure || "").slice(0, 30), area: sqm(g.bArea) }] : [];
   if (g.built && g.built.length <= 20) put("built", g.built);
   if (g.zoning) { const zs = ZONES.filter(z => g.zoning.includes(z) && !ZONES.some(o => o !== z && o.includes(z) && g.zoning.includes(o))); if (zs[0]) put("zoning", zs[0]); if (zs[1]) put("zoning2", zs[1]); }
-  const pct = v => (z2h(v || "").match(/\d{2,3}\s*%/g) || []).map(x => x.replace(/\s/g, ""));
-  const kp = pct(g.kenpei), ys = pct(g.yoseki);
+  const pct = v => (z2h(v || "").replace(/％/g, "%").match(/\d{2,3}(?:\.\d)?\s*%/g) || []).map(x => x.replace(/\s/g, ""));
+  let kp = pct(g.kenpei), ys = pct(g.yoseki);
+  // 「建ぺい率／容積率 80％／400％」「建蔽率・容積率：60%・200%」のように、2つ並べて書かれているとき
+  const flat = z2h(String(doc.text || "")).replace(/％/g, "%").replace(/[ 　\t|]+/g, " ");
+  const pair = flat.match(/建(?:ぺい|蔽|ペい|ペイ|坪)率\s*[・\/／、,]\s*容積率\s*[:：]?\s*(?:\n\s*)?(\d{2,3})\s*%\s*[・\/／、,]\s*(\d{2,3})\s*%/) || flat.match(/建(?:ぺい|蔽|ペい|ペイ|坪)率\s*[:：]?\s*(\d{2,3})\s*%\s*[・\/／、, ]\s*容積率\s*[:：]?\s*(\d{2,3})\s*%/);
+  if (pair && (!ys.length || /容積/.test(g.kenpei || ""))) { kp = [pair[1] + "%"]; ys = [pair[2] + "%"]; }
+  else if (/容積/.test(g.kenpei || "") && kp.length >= 2 && !ys.length) { ys = [kp[1]]; kp = [kp[0]]; }
   if (kp[0]) put("kenpei", kp[0]); if (kp[1]) put("kenpei2", kp[1]); if (ys[0]) put("yoseki", ys[0]); if (ys[1]) put("yoseki2", ys[1]);
   if (g.bouka) put("bouka", /準防火/.test(g.bouka) ? "準防火地域" : /防火/.test(g.bouka) ? "防火地域" : /なし|無/.test(g.bouka) ? "指定なし" : "");
+  else if (doc.sheet || listingScore(doc.text) >= 6) { // 物件概要書の中に「準防火地域」などと書かれていれば、その物件の指定とみる
+    const t = flat.replace(/防火・準防火地域|防火地域・準防火地域|防火地域又は準防火地域/g, "");
+    if (/準防火地域/.test(t)) put("bouka", "準防火地域"); else if (/防火地域/.test(t)) put("bouka", "防火地域"); else if (/防火(?:指定)?\s*[:：]?\s*(?:なし|無し|指定なし)/.test(flat)) put("bouka", "指定なし");
+  }
+  if (g.keikan && g.keikan.length <= 30) put("keikan", g.keikan);
+  else if (!g.keikan) { const m = flat.match(/[^\s、。]{0,12}景観計画区域[^\s、。]{0,12}|景観地区[^\s、。]{0,8}/); if (m && (doc.sheet || listingScore(doc.text) >= 6)) put("keikan", m[0].replace(/^景観[^:：]{0,6}[:：]/, "").slice(0, 30)); }
   if (g.chimoku && g.chimoku.length <= 12) put("chimoku", g.chimoku);
   if (g.kenri) { const m = g.kenri.match(/定期借地権|借地権|所有権|地上権|賃借権/); if (m) put("kenri", m[0]); }
   if (g.genkyo && g.genkyo.length <= 20) put("genkyo", g.genkyo);
@@ -5767,6 +6158,8 @@ function applyFacts(f) {
   if (!d.zoning && sp.zoning) setv("zoning", sp.zoning, "rep");
   if (!d.kenpei && sp.kenpei) setv("kenpei", String(sp.kenpei), "rep");
   if (!d.yoseki && sp.yoseki) setv("yoseki", String(sp.yoseki), "rep");
+  if (!d.bouka && /防火|指定なし/.test(sp.bouka || "")) setv("bouka", /準防火/.test(sp.bouka) ? "準防火地域" : /防火地域/.test(sp.bouka) ? "防火地域" : "指定なし", "rep", { unc: true, note: "物件レポートの用途地域のページから読み取り。物件の位置で確認してください" });
+  if (!d.keikan && /景観/.test(sp.keikan || "")) setv("keikan", String(sp.keikan).slice(0, 40), "rep", { unc: true });
   if (!d.addrDisp && f.address) setv("addrDisp", toJukyo(f.address), "rep", { unc: true, note: `物件レポートの調査住所「${f.address}」から変換。住居表示か地番表記かを確認してください` });
   if (!d.areaKobo && num(sp.landM2)) setv("areaKobo", num(sp.landM2).toFixed(2), "rep", { unc: true });
   addReportBuilding();
@@ -5804,7 +6197,7 @@ function applySite(s) {
   S.site = s; const all = Array.isArray(s.roads) ? s.roads.filter(Boolean) : [], roads = all.filter(r => num(r.widthM) || num(r.frontageM));
   const sideTxt = x => (x ? (/側$/.test(x) ? x : x + "側") : "");
   const kindTxt = r => { const k = String(r.kind || "").replace(/（推定）|\(推定\)/g, ""), nm = String(r.name || "").replace(/（分かれば）|不明/g, "").trim(); return /公道|私道/.test(k) ? `${/私道/.test(k) ? "私道" : "公道"}${nm ? `（${nm}）` : ""}` : "（公道・私道は要確認）"; };
-  const note = `${calib ? "公図の縮尺が分からないため、登記簿の地積から縮尺を割り出して概算" : "公図の縮尺から概算"}（AI・信頼度${s.confidence || "?"}）。種別の根拠：${all.map(r => r.kindBasis).filter(Boolean).join("／") || "—"}。「図面で測る」で確かめられます`;
+  const note = `${calib ? "公図の縮尺が分からないため、登記簿の地積から縮尺を割り出して概算" : S.siteFrom === "aerial" ? "公図がないため、航空写真（国土地理院）の10mの格子から概算" : "公図の縮尺から概算"}（AI・信頼度${s.confidence || "?"}）。種別の根拠：${all.map(r => r.kindBasis).filter(Boolean).join("／") || "—"}。「図面で測る」で確かめられます`;
   if (roads.length || all.some(r => /公道|私道/.test(r.kind || ""))) {
     const list = roads.length ? roads : all;
     setv("road", list.map(r => `${sideTxt(r.side)} ${num(r.widthM) ? `幅員約${num(r.widthM)}m ` : ""}${kindTxt(r)}`.trim()).join("／"), "ai", { unc: true, note });
@@ -5854,16 +6247,16 @@ function baseQuestions() {
   if (!d.price) add("price", "売出価格を入力してください", ["ご相談"], true);
   else if (S.unc.has("price")) add("price", `価格は「${d.price}」で掲載しますか？（物件レポートの想定価格です）`, ["このまま掲載", "ご相談"], true);
   if (!d.gakku) add("gakku", "学校区（小学校・中学校）を入力してください。手順2の「ネットの情報で裏付ける」でも調べられます", [], true);
-  else if (S.unc.has("gakku")) add("gakku", `学校区は「${d.gakku}」で合っていますか？（AIの推定です。教育委員会の通学区域で確認してください）`, ["このまま掲載"], true);
+  else if (S.unc.has("gakku") && ["near", "ai"].includes(S.src.gakku)) add("gakku", `学校区は「${d.gakku}」で合っていますか？（${S.src.gakku === "near" ? "最寄りの公立校からの推定" : S.src.gakku === "web" ? "ネットで調べた結果" : "AIの推定"}です。教育委員会の通学区域で確認してください）`, ["このまま掲載"], true);
   const zc = [...new Set((S.zoneCands || []).map(c => c.zoning))];
   if (!d.straddle && zc.length >= 2) add("zoning", `用途地域が資料によって異なります（${zc.slice(0, 2).join("・")}）。どれですか？`, [...zc.slice(0, 2), "両地域にまたがる"], true);
   else if (d.straddle && (S.unc.has("zoning2") || S.unc.has("kenpei2") || S.unc.has("yoseki2"))) add("zoning", `敷地が「${d.zoning}」と「${d.zoning2}」の2つの用途地域にまたがる、で合っていますか？（②の建ぺい率・容積率も確認してください）`, ["このまま掲載", d.zoning, d.zoning2], true);
-  if (S.unc.has("bouka") || !d.bouka) add("bouka", "物件の位置の防火指定を確認してください", ["防火地域", "準防火地域", "指定なし"]);
+  if (!d.bouka || (S.unc.has("bouka") && ["ai", "near"].includes(S.src.bouka))) add("bouka", "物件の位置の防火指定を確認してください", ["防火地域", "準防火地域", "指定なし"]);
   if (!d.chimoku && S.reg.length) add("chimoku", "地目を読み取れませんでした。土地の登記簿の表題部の地目を入力してください", ["宅地", "雑種地", "宅地・雑種地"], true);
   if (!d.road || /要確認/.test(d.road)) add("road", d.road ? `前面道路の公道・私道の別が分かりませんでした（${d.road}）。確認して入力してください（例：南側 幅員約12m 公道）` : "前面道路（方位・幅員・公道／私道）を入力してください（例：南側 幅員約12m 公道）", [], true);
   if (!d.frontage) add("frontage", "間口を入力してください（左の「📏 公図・地図で測る」でも測れます）");
   if (!d.kenpei || !d.yoseki) add(!d.kenpei ? "kenpei" : "yoseki", "建ぺい率・容積率を読み取れませんでした。用途地域図か役所の都市計画情報で確認して入力してください");
-  if (/調査中|^$/.test(d.kyokai)) add("kyokai", "境界は確定していますか？", ["確定済", "未確定", "調査中"]);
+  if (!d.kyokai) add("kyokai", "境界は確定していますか？", ["確定済", "未確定", "調査中"]);
   if (!d.areaJissoku) add("areaJissoku", "実測面積があれば入力してください（なければ「あとで」）");
   if (/調査中|^$/.test(d.gas)) add("gas", "ガスの種類は？", ["都市ガス", "プロパンガス", "オール電化"]);
   if (/調査中|^$/.test(d.gesui)) add("gesui", "下水道は？", ["公共下水", "浄化槽"]);
@@ -5898,13 +6291,15 @@ async function aiWebResearch() {
 ■物件
 ${propertySummary()}
 
-■調べること（検索は4回まで。所在地の町名・字・番地で検索してよい）
+■調べること（検索は4回まで。所在地の町名・字・番地で検索してよい。市町村の公式の資料（PDFを含む）は開いて確かめてよい）
 1. エリアの性格と人気の理由（住宅地・商業地・観光地としての特徴）、近くのランドマーク・観光地・大きな施設
 2. 交通：最寄りの駅・幹線道路・インターチェンジ、那覇空港や市の中心部までの距離・所要時間
 3. 将来性：再開発・新しい商業施設・道路や駅の整備計画、地価や人口の動き（年と数字が分かるもの）
 4. 歴史・文化：地名の由来、史跡、まちの成り立ち（確かな出典があるものだけ）
-5. 学校区：所在地の公立小学校・中学校の通学区域（市町村・教育委員会の公開資料で確認）。番地や号で分かれる地域はその旨
-6. 社内確認用：ハザード（浸水・津波・土砂災害の想定）、景観計画・臨港地区・地区計画などの規制
+5. 学校区：所在地の公立小学校・中学校の通学区域（市町村・教育委員会の通学区域の一覧を開いて、町名・丁目・番地で確認）。番地や号で分かれる地域はその旨
+6. 景観：所在地が市町村の景観計画区域か（計画の名前、重点地区・景観地区に当たればその名前）
+7. 都市計画：所在地の用途地域・建ぺい率・容積率・防火指定（防火地域／準防火地域／指定なし）が、市町村の公開資料で所在地について確かに分かる場合だけ
+8. 社内確認用：ハザード（浸水・津波・土砂災害の想定）、臨港地区・地区計画などの規制
 
 ■条件
 - 出典URLのある事実だけを書く。推測しない。数字には年・時点を付ける。
@@ -5912,28 +6307,62 @@ ${propertySummary()}
 - 欠点（ハザードなど）は facts に入れず、hazards・rules に入れる。
 
 JSONだけを返す:
-{"area":"エリアの性格（80字以内）","facts":[{"kind":"交通|立地|生活利便|教育|医療|自然・眺望|商業性|将来性|歴史・文化","text":"事実（80字以内）","src":"出典URL"}],"gakku":{"elem":"○○小学校","junior":"○○中学校","note":"番地で分かれるなどの注意（なければ空）","src":"出典URL","confidence":"高/中/低"},"hazards":[{"text":"…","src":"URL"}],"rules":[{"text":"…","src":"URL"}]}`, { modelTier: "research", webSearch: { maxUses: 4, city }, maxTokens: 6000 });
+{"area":"エリアの性格（80字以内）","facts":[{"kind":"交通|立地|生活利便|教育|医療|自然・眺望|商業性|将来性|歴史・文化","text":"事実（80字以内）","src":"出典URL"}],"gakku":{"elem":"○○小学校","junior":"○○中学校","note":"番地で分かれるなどの注意（なければ空）","src":"出典URL","confidence":"高/中/低"},"keikan":{"text":"景観計画区域内（○○市景観計画）など40字以内","src":"出典URL"},"bouka":{"value":"防火地域/準防火地域/指定なし（分からなければ空）","src":"出典URL","confidence":"高/中/低"},"zoning":{"zoning":"用途地域（分からなければ空）","kenpei":"60%","yoseki":"200%","src":"出典URL","confidence":"高/中/低"},"hazards":[{"text":"…","src":"URL"}],"rules":[{"text":"…","src":"URL"}]}`, { modelTier: "research", webSearch: { maxUses: 4, fetch: 2, city }, maxTokens: 6000 });
   const url = u => (/^https:\/\/\S+$/.test(String(u || "").trim()) ? String(u).trim() : "");
   const str = (v, n) => String(v || "").replace(/\s+/g, " ").trim().slice(0, n);
   const list = a => (Array.isArray(a) ? a : []).map(x => ({ kind: str(x?.kind, 8), text: str(x?.text, 120), src: url(x?.src) })).filter(x => x.text);
   const g = o?.gakku && typeof o.gakku === "object" ? { elem: str(o.gakku.elem, 30), junior: str(o.gakku.junior, 30), note: str(o.gakku.note, 80), src: url(o.gakku.src), confidence: str(o.gakku.confidence, 2) } : null;
-  return { area: str(o?.area, 120), facts: list(o?.facts).slice(0, 12), gakku: g && (g.elem || g.junior) ? g : null, hazards: list(o?.hazards).slice(0, 6), rules: list(o?.rules).slice(0, 6), sources: (o?.__sources || []).slice(0, 20), search: o?.__search || null };
+  const kk = o?.keikan && typeof o.keikan === "object" && str(o.keikan.text, 40) && !/不明|分から/.test(o.keikan.text) ? { text: str(o.keikan.text, 40), src: url(o.keikan.src) } : null;
+  const bk = o?.bouka && /防火|指定なし/.test(o.bouka.value || "") ? { value: /準防火/.test(o.bouka.value) ? "準防火地域" : /防火地域/.test(o.bouka.value) ? "防火地域" : "指定なし", src: url(o.bouka.src), confidence: str(o.bouka.confidence, 2) } : null;
+  const zz = o?.zoning && normZone(o.zoning.zoning) ? { zoning: normZone(o.zoning.zoning), kenpei: /\d/.test(o.zoning.kenpei || "") ? str(o.zoning.kenpei, 6).replace(/％/, "%") : "", yoseki: /\d/.test(o.zoning.yoseki || "") ? str(o.zoning.yoseki, 6).replace(/％/, "%") : "", src: url(o.zoning.src), confidence: str(o.zoning.confidence, 2) } : null;
+  return { area: str(o?.area, 120), facts: list(o?.facts).slice(0, 12), gakku: g && (g.elem || g.junior) ? g : null, keikan: kk, bouka: bk && (bk.src ? bk : { ...bk, confidence: "低" }), zoning: zz && (zz.src ? zz : { ...zz, confidence: "低" }), hazards: list(o?.hazards).slice(0, 6), rules: list(o?.rules).slice(0, 6), sources: (o?.__sources || []).slice(0, 20), search: o?.__search || null };
+}
+// 所在地の位置・標高・前面道路の手がかり（国土地理院）。公図の読み取り（AI）と周辺の調査の両方で使うので、住所ごとに一度だけ調べる
+// 対象の筆（登記簿の地番。登記簿がなければ「所在地（登記簿上）」の欄の「24番3、4、101番3」の書き方から）
+function lotsFromAddr(s) {
+  const t = z2h(String(s || "")).normalize("NFKC").replace(/\s/g, "").replace(/^沖縄県/, "");
+  const m = t.match(/^(.*?[^\d、,・-])(\d+番地?\d*(?:[、,・]\d+(?:番地?\d*)?)*)/);
+  if (!m) return [];
+  let base = "";
+  return m[2].split(/[、,・]/).map(x => { const mm = x.match(/^(\d+)番地?(\d*)$/); if (mm) { base = mm[1]; return { town: m[1], lot: `${mm[1]}番${mm[2]}` }; } return base && /^\d+$/.test(x) ? { town: m[1], lot: `${base}番${x}` } : null; }).filter(Boolean);
+}
+function siteLots() {
+  const lands = S.reg.length ? regParsed().lands.filter(l => l.lot) : [];
+  return lands.length ? lands.map(l => ({ town: l.town || "", lot: l.lot })) : lotsFromAddr(S.d.addrReg);
+}
+// 位置（国土地理院）・標高・前面道路の手がかり・筆の形（登記所備付地図）・学校区（国土数値情報）。同じ住所なら1回だけ調べる
+async function ensureLoc() {
+  if (!STANDALONE || !window.Near) return null;
+  const qs = researchQueries(); if (!qs.length) return null;
+  const lots = siteLots();
+  const key = qs.join("|") + "#" + lots.map(l => l.town + l.lot).join(",");
+  if (S.loc?.key === key) return S.loc.p;
+  const p = (async () => {
+    const geo = await Near.geocode(qs).catch(() => null); if (!geo) return { geo: null };
+    const [el, rd, pc] = await Promise.allSettled([Near.elevation(geo), Near.roadsNear(geo), lots.length && Near.parcels ? Near.parcels(geo, lots) : Promise.resolve(null)]);
+    const parcels = pc.status === "fulfilled" ? pc.value : null;
+    const schools = Near.schoolDistricts ? await Near.schoolDistricts(parcels?.center || geo).catch(() => null) : null;
+    return { geo, elev: el.status === "fulfilled" ? el.value : null, roads: rd.status === "fulfilled" ? rd.value : null, parcels, schools };
+  })();
+  S.loc = { key, p };
+  return p;
 }
 async function researchArea(onMsg) {
-  const R = { at: new Date().toISOString(), geo: null, elev: null, fac: [], counts: {}, web: null, errors: [] };
+  const R = { at: new Date().toISOString(), geo: null, elev: null, fac: [], counts: {}, web: null, errors: [], roads: null, osmWays: [], parcels: null, schools: null };
   const qs = researchQueries();
   const mapJob = (async () => {
     if (!qs.length) { R.errors.push("所在地が入っていないため、地図での周辺調査を省略しました"); return; }
     onMsg?.("所在地の位置を調べています（国土地理院）");
-    R.geo = await Near.geocode(qs).catch(() => null);
+    const L = await ensureLoc().catch(() => null);
+    R.geo = L?.geo || null; R.elev = L?.elev ?? null; R.roads = L?.roads || null; R.parcels = L?.parcels || null; R.schools = L?.schools || null;
     if (!R.geo) { R.errors.push("所在地の位置が分かりませんでした（地図サービスにつながらないか、住所を読み取れませんでした）"); return; }
     onMsg?.("周辺の施設を調べています（OpenStreetMap）");
-    const [fa, el] = await Promise.allSettled([Near.facilities(R.geo), Near.elevation(R.geo)]);
-    if (el.status === "fulfilled") R.elev = el.value;
+    const [fa] = await Promise.allSettled([Near.facilities(R.geo)]);
     if (fa.status !== "fulfilled") { R.errors.push("周辺の施設を調べられませんでした（地図サービスが混み合っている可能性があります。あとで「周辺を調べ直す」を押してください）"); return; }
-    const all = fa.value; R.total = all.length;
+    const all = fa.value; R.total = all.length; R.osmWays = all.osmWays || [];
     for (const c of ["スーパー", "コンビニ", "ドラッグストア", "クリニック", "病院", "公園", "銀行", "郵便局", "幼稚園・保育園"]) R.counts[c] = all.filter(f => f.cat === c && f.straight <= 1000).length;
     const picked = []; for (const [cat, n] of RS_PICK) picked.push(...all.filter(f => f.cat === cat).slice(0, n));
+    for (const sc of [R.schools?.elem, R.schools?.junior]) { const f = sc && all.find(x => /学校/.test(x.cat) && sameName(x.name, sc.name)); if (f && !picked.includes(f)) picked.push(f); } // 学校区の学校は遠くても道のりを出す
     // 1件ずつ道のりを出すときに大事な施設が先になるように並べる
     const pri = ["駅", "バス停", "スーパー", "コンビニ", "小学校", "中学校", "小中学校", "病院", "公園"];
     picked.sort((a, b) => ((pri.indexOf(a.cat) + 1 || 99) - (pri.indexOf(b.cat) + 1 || 99)) || a.straight - b.straight);
@@ -5954,6 +6383,9 @@ function researchText(R = S.research) {
   if (!R) return "（なし）";
   const L = [];
   if (R.geo) L.push(`起点：${R.geo.label}（${R.geo.precise ? "番地付近まで特定" : "丁目・字の中心付近のため、距離は目安"}）${R.elev != null ? `／標高 約${R.elev}m（国土地理院）` : ""}`);
+  if (R.parcels?.fronts?.length) L.push(`前面道路・間口（登記所備付地図で計測）：${R.parcels.fronts.map(f => `${frontText(f, R.osmWays)}・間口約${f.len}m`).join("／")}／敷地：${R.parcels.shape}${R.parcels.corner ? "・" + R.parcels.corner : ""}・地図上の面積約${Math.round(R.parcels.area)}㎡`);
+  else if (R.roads?.roads?.length) L.push(`前面道路の手がかり（国土地理院の道路データ・推定）：${R.roads.roads.map(r => roadTextOf(r, R.osmWays)).join("／")}`);
+  if (R.schools) L.push(`学校区（国土数値情報の通学区域 ${R.schools.ver}）：${[R.schools.elem && "小学校 " + R.schools.elem.name, R.schools.junior && "中学校 " + R.schools.junior.name].filter(Boolean).join("・")}`);
   const byCat = new Map(); for (const f of R.fac || []) { if (!byCat.has(f.cat)) byCat.set(f.cat, []); byCat.get(f.cat).push(f); }
   for (const [cat, fs] of byCat) L.push(`- ${cat}：${fs.map(f => `${f.name} ${f.road ? `道路距離${f.road}m${f.road <= WALK_MAX ? `（${roadWalk(f.road)}）` : "（徒歩圏外。距離だけ書く）"}` : `直線${f.straight}m（道路距離なし）`}`).join("／")}`);
   const cnt = Object.entries(R.counts || {}).filter(([, n]) => n).map(([c, n]) => `${c}${n}件`).join("・");
@@ -5994,21 +6426,118 @@ function applyResearchTransport(R) {
   return rows.length;
 }
 // 学校区：ネットで確かめた通学区域（物件レポート・資料・手入力の値があればそちらを優先）
+function applySchoolDistricts(R) {
+  const g = R?.schools; if (!g || ["manual", "rep", "doc"].includes(S.src.gakku)) return false;
+  const rd = n => (R.fac || []).find(f => /学校/.test(f.cat) && f.road && sameName(f.name, n))?.road;
+  const part = (lab, sc) => (sc ? `${lab}：${shortSchool(sc.name)}${rd(sc.name) && rd(sc.name) <= WALK_MAX ? `（${roadWalk(rd(sc.name))}）` : ""}` : "");
+  const t = g.elem && g.junior && g.elem.name === g.junior.name ? part("小中学校", g.elem) : [part("小学校", g.elem), part("中学校", g.junior)].filter(Boolean).join("　");
+  if (!t) return false;
+  const edge = [g.elem, g.junior].filter(sc => sc && sc.edgeM != null && sc.edgeM < 60);
+  setv("gakku", t, "map", { unc: true, note: `国土数値情報（小学校区・中学校区 ${g.ver}・国土交通省）の通学区域から判定${edge.length ? `。通学区域の境目から約${Math.min(...edge.map(sc => sc.edgeM))}mのため、特に確認してください` : ""}${(g.elem && rd(g.elem.name)) || (g.junior && rd(g.junior.name)) ? "。徒歩分数は道路距離（OpenStreetMap）から80m=1分で計算" : ""}。${SCHOOL_NOTE}` });
+  S.questions.forEach(q => { if (q.key === "gakku") q.done = true; });
+  return true;
+}
 function applyResearchGakku(R) {
   const g = R?.web?.gakku; if (!g || ["manual", "rep", "doc"].includes(S.src.gakku)) return false;
   const rd = n => (R.fac || []).find(f => /学校/.test(f.cat) && f.road && sameName(f.name, n))?.road;
   const part = (lab, n) => (n ? `${lab}：${shortSchool(n)}${rd(n) ? `（${roadWalk(rd(n))}）` : ""}` : "");
   const t = g.elem && g.elem === g.junior ? part("小中学校", g.elem) : [part("小学校", g.elem), part("中学校", g.junior)].filter(Boolean).join("　");
   if (!t) return false;
-  const official = /\.lg\.jp|[./]city\.|[./]town\.|[./]vill\.|pref\.okinawa|\.ed\.jp|kyoiku|edu/.test(g.src || "");
-  setv("gakku", t, "web", { unc: !(official && g.confidence === "高") || !!g.note, note: `ネット検索で確認${g.src ? `（出典：${g.src}）` : ""}${g.note ? `。注意：${g.note}` : ""}${rd(g.elem) || rd(g.junior) ? "。徒歩分数は道路距離（OpenStreetMap）から80m=1分で計算" : ""}。${SCHOOL_NOTE}` });
+  const official = /\.lg\.jp|[./]city\.|[./]town\.|[./]vill\.|pref\.okinawa|\.ed\.jp|kyoiku|edu/.test(g.src || ""), sure = official && g.confidence === "高";
+  // 国土数値情報の通学区域で判定済みのとき：一致すれば裏付け（市町村の資料で確度が高ければ黄色を外す）。違えば通学区域の判定を残し、注意を書く
+  //（AIが市町村の一覧表を読み違えることがあるため、地図の判定を優先する）
+  if (S.src.gakku === "map" && R.schools) {
+    const same = [[g.elem, R.schools.elem?.name], [g.junior, R.schools.junior?.name]].every(([a, b]) => !a || !b || sameName(a, b));
+    S.notes.gakku = `${S.notes.gakku || ""}。${same ? `ネット検索（${g.src || "出典不明"}）とも一致` : `注意：ネット検索では「${t}」（${g.src || "出典不明"}）。どちらが正しいか教育委員会の資料で確認してください`}`;
+    if (same && sure && !g.note) S.unc.delete("gakku");
+    return true;
+  }
+  setv("gakku", t, "web", { unc: !sure || !!g.note, note: `ネット検索で確認${g.src ? `（出典：${g.src}）` : ""}${g.note ? `。注意：${g.note}` : ""}${rd(g.elem) || rd(g.junior) ? "。徒歩分数は道路距離（OpenStreetMap）から80m=1分で計算" : ""}。${SCHOOL_NOTE}` });
   S.questions.forEach(q => { if (q.key === "gakku" && !S.unc.has("gakku")) q.done = true; });
   return true;
 }
+// 前面道路：国土地理院の道路データ（道路分類・幅員区分）から。AIが公図から読んだ値があればそちらを優先し、公道・私道だけ補う
+function roadTextOf(r, ways) {
+  const nm = Near.roadName?.(r.at, ways) || "", kind = nm.startsWith(r.ctg) ? nm : `${r.ctg}${nm ? "・" + nm : ""}`;
+  return `${r.dir}側 幅員${r.width} ${r.pub ? "公道" : "私道の可能性"}（${kind}）`;
+}
+const AUTO_SRC = ["near", "ai", "map"]; // 自動で入れた値（人が入れた値・資料から読んだ値は上書きしない）
+function frontText(f, ways) {
+  const nm = (f.at && Near.roadName?.(f.at, ways)) || "";
+  const cls = f.ctg && f.ctg !== "道路" ? (nm.startsWith(f.ctg) ? nm : `${f.ctg}${nm ? "・" + nm : ""}`) : nm;
+  const detail = cls || (f.kind === "lot" ? `地番${f.nbNo}の道路` : "地番のない道路");
+  return `${f.dir}側 幅員${f.widthM ? Near.fmtW(f.widthM) : "要確認"} ${f.pub ? "公道" : "私道の可能性"}（${detail}）`;
+}
+function parcelNote(P, k) {
+  const src = `法務省の登記所備付地図（${P.map?.name || "地図"}・縮尺1/${P.map?.scale || "?"}・精度区分${P.map?.acc || "?"}。2024年4月公開データをAMXプロジェクトが変換したもの）`;
+  const total = (S.reg.length ? regParsed().lands : []).reduce((a, l) => a + (num(l.area) || 0), 0) || num(S.d.areaKobo);
+  const diff = total ? Math.round((P.area - total) / total * 1000) / 10 : null;
+  const areaTxt = `地図上の面積 約${fmtM2(P.area)}㎡${total ? `（公簿 ${fmtM2(total)}㎡・差${diff > 0 ? "+" : ""}${diff}%）` : ""}・形状 ${P.shape}${P.corner ? `・${P.corner}` : ""}`;
+  const miss = P.missing?.length ? `。地図に見つからない地番：${P.missing.join("・")}（分筆などで地図が古い可能性。間口が足りないかもしれません）` : "";
+  const warn = diff != null && Math.abs(diff) > 10 ? "。地図の面積が公簿と大きく違うため、筆の範囲を確認してください" : "";
+  if (k === "frontage") return `${src}の筆界から計測（${P.found.length}筆の外周のうち道路に接する長さ）。${areaTxt}${miss}${warn}。現地・測量図で確認してください`;
+  const narrow = P.fronts.some(f => f.widthM && f.widthM < 4) ? "。幅員4m未満の道路があります（建築時にセットバックが必要な可能性）" : "";
+  const w = P.fronts.map(f => `${f.dir}側：筆界での幅（道路敷）${f.legalW ?? "－"}m／国土地理院の道路縁の間 ${f.physW ?? "－"}m`).join("、");
+  return `${src}から計測。幅員は対象地の境界から道路の向かい側の境界まで（${w}）。公道・私道は地番の有無と国土地理院の道路分類から推定${narrow}。正式には道路台帳・現地で確認してください`;
+}
+function applyParcels(R) {
+  const P = R?.parcels, fr = (P?.fronts || []).filter(f => f.len >= 2); if (!fr.length) return 0;
+  const can = k => !S.d[k] || AUTO_SRC.includes(S.src[k]);
+  if (can("road")) setv("road", fr.map(f => frontText(f, R.osmWays)).join("／"), "map", { unc: true, note: parcelNote(P, "road") });
+  if (can("frontage")) setv("frontage", fr.map(f => `${f.dir}側 約${f.len}m`).join("／") + (P.corner ? `（${P.corner}）` : ""), "map", { unc: true, note: parcelNote(P, "frontage") });
+  S.site = { ...(S.site || {}), from: "parcel", shape: P.shape, corner: P.corner === "角地", cornerType: P.corner || "", areaMap: P.area, roads: fr.map(f => ({ side: f.dir, widthM: f.widthM, frontageM: f.len, kind: f.pub ? "公道" : "私道の可能性" })) };
+  if (fr.length >= 2) S.geoCorner = true;
+  const nar = fr.filter(f => f.widthM && f.widthM < 4);
+  if (nar.length && !String(S.internal || "").includes("セットバック")) S.internal = [S.internal, `前面道路の幅員が4m未満の可能性（${nar.map(f => `${f.dir}側 約${f.widthM}m`).join("・")}）。建築時のセットバックの要否を役所で確認`].filter(Boolean).join("\n");
+  return fr.length;
+}
+function applyResearchRoad(R) {
+  const np = applyParcels(R); if (np) return np;
+  const rs = R?.roads?.roads || []; if (!rs.length) return 0;
+  if (rs.length >= 2) S.geoCorner = true;
+  const note = `国土地理院の道路データ（道路中心線の分類。幅員は${rs.some(r => r.wBy === "edge") ? "地図の道路の端（道路縁）の間を測った概算で歩道を含む" : "地図の幅員区分"}）とOpenStreetMapの道路名から推定（起点：${R.roads.origin}）。方位・幅員・公道私道は公図・現地・道路台帳で確認してください`;
+  const cur = String(S.d.road || "");
+  if (!cur || S.src.road === "near") { setv("road", rs.map(r => roadTextOf(r, R.osmWays)).join("／"), "near", { unc: true, note }); return rs.length; }
+  // AIが公図から幅員を読んだが、公道・私道が分からなかったとき
+  if (/公道・私道は要確認/.test(cur) && rs[0].pub) { setv("road", cur.replace("（公道・私道は要確認）", roadTextOf(rs[0], R.osmWays).replace(/^.*?(公道（.*）)$/, "$1")), S.src.road || "ai", { unc: true, note: `${S.notes.road || ""}／公道・私道は国土地理院の道路分類から補足`.replace(/^／/, "") }); return 1; }
+  return 0;
+}
+// 学校区：ネットで確かめられなかったときは、最寄りの公立小・中学校を「推定」として入れる（黄色）
+const PRIVATE_SCHOOL = /私立|附属|付属|学院|学園|インターナショナル|朝鮮|カトリック|アミークス|大学|特別支援|養護/;
+function applyNearestSchools(R) {
+  if (S.d.gakku || ["manual", "rep", "doc", "web"].includes(S.src.gakku)) return false;
+  const pick = cats => (R?.fac || []).filter(f => cats.includes(f.cat) && !PRIVATE_SCHOOL.test(f.name)).sort((a, b) => (a.road ?? a.straight * 1.3) - (b.road ?? b.straight * 1.3))[0];
+  const el = pick(["小学校", "小中学校"]), jr = pick(["中学校", "小中学校"]);
+  if (!el && !jr) return false;
+  const part = (lab, f) => (f ? `${lab}：${shortSchool(f.name)}${f.road && f.road <= WALK_MAX ? `（${roadWalk(f.road)}）` : ""}` : "");
+  const t = el && el === jr ? part("小中学校", el) : [part("小学校", el), part("中学校", jr)].filter(Boolean).join("　");
+  setv("gakku", t, "near", { unc: true, note: `最寄りの公立小・中学校から推定しました（通学区域は未確認）。徒歩分数は道路距離（OpenStreetMap）から80m=1分で計算。${SCHOOL_NOTE}` });
+  return true;
+}
+// 景観：市町村の景観計画（確かめた市町村だけ）。ネット検索で分かったときはそちらを使う
+const KEIKAN_CITY = [[/那覇市/, "景観計画区域内（那覇市景観計画・市全域）", "那覇市景観計画（景観計画区域は市全域）"], [/石垣市/, "景観計画区域内（石垣市風景計画）", "石垣市風景計画。景観地区（川平など）に入るかは市に確認"]];
+function applyKeikan(R) {
+  if (S.d.keikan || ["manual", "doc", "map", "rep"].includes(S.src.keikan)) return false;
+  const w = R?.web?.keikan;
+  if (w?.text) { setv("keikan", w.text.slice(0, 40), "web", { unc: true, note: `ネット検索で確認${w.src ? `（出典：${w.src}）` : ""}。届出の要否は役所で確認してください` }); return true; }
+  const a = S.d.addrDisp || S.d.addrReg || "", hit = KEIKAN_CITY.find(([re]) => re.test(a));
+  if (hit) { setv("keikan", hit[1], "rule", { unc: true, note: `${hit[2]}。重点地区・景観地区に当たるか、一定規模以上の建築等の届出が必要かは役所で確認してください` }); return true; }
+  return false;
+}
 function applyResearch(R) {
-  S.research = R; const out = { tr: 0, gakku: false };
+  S.research = R; const out = { tr: 0, gakku: false, district: false, road: 0, school: false, keikan: false };
   if (!R) return out;
-  out.tr = applyResearchTransport(R); out.gakku = applyResearchGakku(R);
+  out.tr = applyResearchTransport(R); out.district = applySchoolDistricts(R); out.gakku = applyResearchGakku(R);
+  out.road = applyResearchRoad(R); out.school = !out.gakku && !out.district && applyNearestSchools(R); out.keikan = applyKeikan(R);
+  const wb = R.web || {};
+  // ネットで調べた法令（信頼度「高」「中」のとき、空いている欄に黄色で入れる。「低」は入れない）
+  const okConf = c => c === "高" || c === "中";
+  if (wb.bouka?.value && okConf(wb.bouka.confidence) && !S.d.bouka) setv("bouka", wb.bouka.value, "web", { unc: true, note: `ネット検索で確認（信頼度${wb.bouka.confidence}${wb.bouka.src ? `・出典：${wb.bouka.src}` : ""}）。物件の位置で確認してください` });
+  if (wb.zoning?.zoning && okConf(wb.zoning.confidence)) {
+    if (!S.d.zoning) setv("zoning", wb.zoning.zoning, "web", { unc: true, note: `ネット検索で確認（信頼度${wb.zoning.confidence}${wb.zoning.src ? `・出典：${wb.zoning.src}` : ""}）` });
+    if (!S.d.kenpei && wb.zoning.kenpei) setv("kenpei", wb.zoning.kenpei, "web", { unc: true });
+    if (!S.d.yoseki && wb.zoning.yoseki) setv("yoseki", wb.zoning.yoseki, "web", { unc: true });
+  }
   for (const h of [...(R.web?.hazards || []), ...(R.web?.rules || [])]) { const t = `ネット調査（社内確認用）：${h.text}${h.src ? `（${h.src}）` : ""}`; if (!String(S.internal || "").includes(h.text)) S.internal = [S.internal, t].filter(Boolean).join("\n"); }
   const cited = (R.web?.sources || []).filter(x => x.cited), more = (R.web?.sources || []).filter(x => !x.cited);
   for (const x of [...cited, ...more].slice(0, 8)) { const line = `${x.title ? x.title + "：" : ""}${x.url}`; if (!S.sources.some(s => s.includes(x.url))) S.sources.push(line); }
@@ -6017,9 +6546,53 @@ function applyResearch(R) {
 function researchMsg(R, a) {
   if (!R) return "";
   const nRoad = (R.fac || []).filter(f => f.road).length;
-  return [R.geo ? `位置：${R.geo.precise ? "番地付近" : "丁目・字の中心"}${R.elev != null ? `・標高約${R.elev}m` : ""}` : "", R.fac?.length ? `周辺の施設${R.fac.length}件（徒歩の道のり${nRoad}件）` : "", a?.tr ? `交通${a.tr}件に反映` : "", a?.gakku ? "学校区をネットで確認" : "", R.web ? `ネットの情報${R.web.facts.length}件（検索${R.web.search?.searches ?? "?"}回）` : "", ...(R.errors || [])].filter(Boolean).join("／");
+  return [R.geo ? `位置：${R.geo.precise ? "番地付近" : "丁目・字の中心"}${R.elev != null ? `・標高約${R.elev}m` : ""}` : "", R.fac?.length ? `周辺の施設${R.fac.length}件（徒歩の道のり${nRoad}件）` : "", a?.tr ? `交通${a.tr}件に反映` : "", a?.road ? (R.parcels?.fronts?.length ? "前面道路・間口を登記所備付地図で計測" : "前面道路を推定") : "", a?.district ? `学校区を通学区域（国土数値情報）で判定${a?.gakku ? "・ネットでも確認" : ""}` : a?.gakku ? "学校区をネットで確認" : a?.school ? "学校区を最寄りの公立校から推定" : "", a?.keikan ? "景観を記入" : "", R.web ? `ネットの情報${R.web.facts.length}件（検索${R.web.search?.searches ?? "?"}回）` : "", ...(R.errors || [])].filter(Boolean).join("／");
 }
 
+const ZONE_CATCH = {
+  "第一種低層住居専用地域": "落ち着いた低層住宅地", "第二種低層住居専用地域": "落ち着いた低層住宅地",
+  "第一種中高層住居専用地域": "中高層の共同住宅も計画できる住宅地", "第二種中高層住居専用地域": "共同住宅・店舗・事務所も計画できる住宅地",
+  "第一種住居地域": "住宅のほか、一定規模の店舗・事務所・ホテルも計画できる土地", "第二種住居地域": "住宅・店舗・事務所・ホテルなど幅広い用途に使える土地",
+  "準住居地域": "住宅・店舗・事務所・ホテル・倉庫など幅広い用途に使える土地", "田園住居地域": "農地と調和した低層住宅地",
+  "近隣商業地域": "住宅・店舗・事務所・ホテルなど幅広い用途に使える土地", "商業地域": "店舗・事務所・ホテル・共同住宅など幅広い用途に使える土地",
+  "準工業地域": "住宅・店舗・倉庫・工場など幅広い用途に使える土地", "工業地域": "倉庫・工場などの事業用地"
+};
+// 物件の種類（キャッチコピーの下書き用）
+function propType() {
+  const bs = S.d.buildings || []; if (!bs.length) return "売土地";
+  const k = bs.map(b => `${b.kind || b.label || ""}`).join("・"), st = bs.map(b => b.structure || "").join("");
+  if (/共同住宅|マンション|アパート/.test(k)) return /店舗|事務所/.test(k) ? "一棟ビル" : /鉄筋|RC|ＲＣ|鉄骨鉄筋/.test(st) ? "一棟マンション" : "一棟アパート";
+  if (/店舗|事務所/.test(k)) return bs.length > 1 || /鉄筋/.test(st) ? "一棟ビル" : "店舗・事務所";
+  if (/居宅|住宅/.test(k)) return "戸建";
+  return "土地・建物";
+}
+// AIを使わない（またはAIが失敗した）ときのキャッチコピーの下書き：所在地・交通・道路・用途地域・面積から作る
+function ruleCopy() {
+  const d = S.d, R = S.research, out = {};
+  const a = z2h(d.addrDisp || d.addrReg || S.facts?.address || "").replace(/\s/g, "").replace(/^沖縄県/, "").replace(/^[^市]*郡/, "");
+  const m = a.match(/^(.+?[市町村])字?([^\d、,（(]+?)(?:[一二三四五六七八九十]+丁目|丁目|\d|$)/);
+  const area = m ? `${m[1]}${m[2]}`.replace(/字$/, "") : "";
+  const tsubo = num(d.areaKobo) ? Math.round(+TSUBO(num(d.areaKobo))) : num(d.areaJissoku) ? Math.round(+TSUBO(num(d.areaJissoku))) : 0;
+  const tr = d.transport.filter(r => r.stop), rail = tr.find(r => /ゆいレール|モノレール|駅$/.test(r.line + r.stop)), bus = tr.find(r => r !== rail);
+  const mins = r => +((String(r?.walk || "").match(/(\d+)\s*分/) || [])[1] || 99);
+  const mark = rail && mins(rail) <= 15 ? `${stName(rail.stop)}徒歩${mins(rail)}分` : bus && mins(bus) <= 5 ? `バス停徒歩${mins(bus)}分` : "";
+  const type = propType();
+  let title = `【${[area, mark].filter(Boolean).join("・")}${tsubo ? ` 約${tsubo}坪の` : " "}${type}】`;
+  if (title.length > 30) title = `【${area}${tsubo ? ` 約${tsubo}坪の` : " "}${type}】`;
+  if (area || tsubo) out.title = title;
+  const road0 = String(d.road || "").split("／")[0], rname = (road0.match(/（[^）]*・([^）]+)）/) || [])[1] || "";
+  const c1 = [rail && `${/ゆいレール|モノレール/.test(rail.line) ? "ゆいレール" : rail.line}「${stName(rail.stop)}」${rail.walk}`, bus && mins(bus) <= 10 && `バス停「${bus.stop}」${bus.walk}`].filter(Boolean).join("・");
+  if (c1 || rname) out.catch1 = `${c1}${c1 ? "。" : ""}${rname ? `${rname}に面した立地です。` : ""}`.slice(0, 52);
+  const z = normZone(d.zoning), use = ZONE_CATCH[z] || "";
+  const lot = S.site?.cornerType === "角地" ? "角地" : S.site?.shape === "整形地" ? "整形地" : "敷地";
+  if (z || tsubo) out.catch2 = `${z ? `${z}${d.yoseki ? "・容積率" + d.yoseki : ""}` : ""}${z && tsubo ? "、" : ""}${tsubo ? `約${tsubo}坪の${tsubo >= 100 ? "まとまった" : ""}${lot}` : ""}。${use ? use + "です。" : ""}`.slice(0, 57);
+  return out;
+}
+function draftCopy(why) {
+  const c = ruleCopy(); let n = 0;
+  for (const k of ["title", "catch1", "catch2"]) if (c[k] && (!S.d[k] || S.src[k] === "rule")) { setv(k, c[k], "rule", { unc: true, note: why }); n++; }
+  return n;
+}
 // アピールポイントの下書き（AIなし・AIが失敗したとき）。手で書き直したポイントはそのまま
 function draftPoints(why) {
   const pts = S.src.points === "manual" ? [] : rulePoints(); if (!pts.length) return 0;
@@ -6042,7 +6615,7 @@ async function researchNow() {
       if (AI.fn) {
         try { applyCopy(await aiCopy()); how = "アピールポイント・キャッチコピーを作り直しました"; }
         catch (e) { how = draftPoints(`AIでの作成に失敗したため（${errMsg(e)}）、資料の数字と周辺の調査から作った下書きです。言い回しを整えてください`) ? `AIでの作成に失敗したため（${errMsg(e)}）、下書きを作りました` : `AIでの作成に失敗しました（${errMsg(e)}）`; }
-      } else if (draftPoints("AIを使わずに、資料の数字と地図で調べた周辺の施設から作った下書きです。言い回しを整えてください")) how = "アピールポイントの下書きを作り直しました";
+      } else { const why = "AIを使わずに、資料の数字と地図で調べた周辺の施設から作った下書きです。言い回しを整えてください"; if (draftPoints(why) + draftCopy(why)) how = "キャッチコピーとアピールポイントの下書きを作り直しました"; }
     } else how = "アピールポイントは手で書き直してあるため、そのままにしました";
     baseQuestions(); renderForm(); renderPages();
     const u = window.__AI_CFG?.usage?.();
@@ -6106,11 +6679,14 @@ async function generate() {
       await aiReadRegistries(S.reg.filter(r => r.scan && !r.parsed && !r.tried));
       const jobs = [];
       if (S.report) { run(4); jobs.push(aiFacts(S.report).then(f => { applyFacts(f); ok(4); renderForm(); renderPages(); }, e => ng(4, errMsg(e)))); }
-      if (S.maps.length) {
-        run(5); const msgs = [];
-        const needZ = S.maps.some(m => normLabel(m.label) === "用途地域図") && (S.src.zoning !== "map" || !S.d.kenpei || !S.d.yoseki);
+      const Lp = STANDALONE && $("#webOn")?.checked !== false ? await ensureLoc().catch(() => null) : null;
+      const pOk = applyParcels({ parcels: Lp?.parcels, osmWays: [] }) > 0;
+      const needZ = S.maps.some(m => normLabel(m.label) === "用途地域図") && (S.src.zoning !== "map" || !S.d.kenpei || !S.d.yoseki || !S.d.bouka);
+      if (pOk && !needZ) { done(5, `登記所備付地図から前面道路・間口を計測しました（${Lp.parcels.fronts.map(f => `${f.dir}側 間口約${f.len}m・幅員${f.widthM ? Near.fmtW(f.widthM) : "要確認"}`).join("／")}）`); renderForm(); renderPages(); }
+      else if (S.maps.length || (STANDALONE && AI.lim?.images && $("#webOn")?.checked !== false && researchQueries().length)) {
+        run(5); const msgs = pOk ? ["登記所備付地図から前面道路・間口を計測"] : [];
         jobs.push(Promise.allSettled([
-          aiSite().then(s => { applySite(s); renderForm(); renderPages(); }, e => { if (e?.code !== "no_maps") msgs.push("道路・間口：" + errMsg(e)); }),
+          pOk ? Promise.resolve() : aiSite().then(s => { applySite(s); if (S.siteFrom === "aerial") msgs.push("公図がないため、航空写真から道路・間口を概算"); renderForm(); renderPages(); }, e => { if (e?.code !== "no_maps") msgs.push("道路・間口：" + errMsg(e)); }),
           needZ ? aiZoning().then(o => { const n = applyZoningAI(o); if (n) msgs.push(`用途地域図の画像から${n}項目を読み取り`); renderForm(); renderPages(); }, e => msgs.push("用途地域図：" + errMsg(e))) : Promise.resolve()
         ]).then(() => { const bad = msgs.filter(m => /：/.test(m)); bad.length ? ng(5, msgs.join("／")) : done(5, msgs.join("／")); }));
       } else skip(5, "公図・地図がありません");
@@ -6146,14 +6722,16 @@ async function generate() {
     const draft = draftPoints;
     if (txt) {
       run(9);
-      try { applyCopy(await aiCopy()); ok(9); }
-      catch (e) { const n = draft(`AIでの作成に失敗したため（${errMsg(e)}）、資料の数字と周辺の調査から下書きを作りました。言い回しを整えてください`); ng(9, `${errMsg(e)}${n ? "（代わりに、資料の数字と周辺の調査からアピールポイントの下書きを作りました）" : ""}`); }
+      try { applyCopy(await aiCopy()); if (!S.d.title || !S.d.catch1) draftCopy("AIの答えに足りない部分を、資料と周辺の調査から補った下書きです"); ok(9); }
+      catch (e) { const why = `AIでの作成に失敗したため（${errMsg(e)}）、資料の数字と周辺の調査から下書きを作りました。言い回しを整えてください`; const n = draft(why) + draftCopy(why); ng(9, `${errMsg(e)}${n ? "（代わりに、資料の数字と周辺の調査からキャッチコピーとアピールポイントの下書きを作りました）" : ""}`); }
     } else {
-      const n = draft(`AIを使わずに、資料の数字${S.research?.fac?.length ? "と地図で調べた周辺の施設" : ""}から作った下書きです。言い回しを整えてください`);
-      if (n) done(9, `AIを使わずに、資料の数字${S.research?.fac?.length ? "と周辺の施設" : ""}からアピールポイントの下書きを${n}項目作りました（キャッチコピーは手入力）`);
+      const why = `AIを使わずに、資料の数字${S.research?.fac?.length ? "と地図で調べた周辺の施設" : ""}から作った下書きです。言い回しを整えてください`;
+      const n = draft(why), c = draftCopy(why);
+      if (n || c) done(9, `AIを使わずに、資料の数字${S.research?.fac?.length ? "と周辺の施設" : ""}から${c ? "キャッチコピーと" : ""}アピールポイント${n}項目の下書きを作りました`);
       else skip(9, STANDALONE ? "AIを使うと、キャッチコピー・アピールポイントも作れます" : "この表示ではAIを使えません");
     }
     if ($("#memoPrice").value.trim()) setv("price", $("#memoPrice").value.trim(), "manual");
+    if (!S.d.kyokai) setv("kyokai", "調査中", "rule", { note: "既定値です。境界確定の資料があれば直してください" });
     ensureFloorRemark(); ensureZoneRemark();
     run(10); baseQuestions(); renderBins(); renderForm(); renderPages(); ok(10);
     const u = window.__AI_CFG?.usage?.(); if (u?.calls) done(10, `今回のAI利用料の目安：約${u.yen}円（AI ${u.calls}回${u.searches ? `・ネット検索${u.searches}回` : ""}。1ドル160円で計算）`);
@@ -6188,6 +6766,7 @@ function renderBins() {
     ${i === 0 ? '<span class="tag on">大きく</span>' : `<button class="ic" data-ph-top="${p.id}" title="1枚目（大きく載せる）にする">☆</button>`}
     <button class="ic" data-ph-up="${p.id}" aria-label="上へ" ${i ? "" : "disabled"}>▲</button>
     <button class="ic" data-ph-rot="${p.id}" title="90°回す（時計回り）" aria-label="90°回す">⟳</button>
+    <select data-ph-type="${p.id}" aria-label="種類" title="種類を選ぶと仕分けし直します">${PH_TYPES.map(l => `<option value="${l}" ${l === "物件写真" ? "selected" : ""}>${l === "販売図面" ? "販売図面・物件概要書" : l}</option>`).join("")}</select>
     <input type="checkbox" data-ph-inc="${p.id}" ${p.include ? "checked" : ""} aria-label="資料に入れる">${p.moved ? `<div class="ri ok">✓ ${esc(p.moved)}</div>` : ""}${p.rotNote ? `<div class="ri ok">↻ ${esc(p.rotNote)}</div>` : ""}
     ${p.include ? `<input type="text" class="cap" data-ph-cap="${p.id}" value="${esc(p.caption || "")}" placeholder="写真の説明（例: 外観（南側））" aria-label="写真の説明">` : ""}</li>`).join("");
   const docLi = S.docs.map(d => `<li><span class="dk" aria-hidden="true">${DOC_ICON[d.kind] || "📄"}</span><span class="nm" title="${esc(d.name)}">${esc(d.name)}</span><em class="note">${DOC_KIND[d.kind] || ""}${d.sheet || d.brochure ? "・物件概要書（添付しない）" : ""}</em>
@@ -6233,12 +6812,15 @@ function researchHTML() {
   const R = S.research, web = AI.fn && AI.lim?.web;
   if (!STANDALONE) return "";
   const btn = `<button class="btn sm" type="button" id="btnResearch" style="margin-top:8px">${R ? "周辺を調べ直す" : "周辺環境を調べる"}</button>`;
-  if (!R) return `<details class="sec"><summary>周辺環境の調査（地図${web ? "・ネット" : ""}）</summary><div class="body"><p class="note" style="margin:6px 0">自動作成のときに、所在地から周辺の施設・徒歩の道のり・標高を地図で調べ${web ? "、ネット検索で地域の特徴・開発・学校区も調べ" : ""}て、アピールポイントの材料にします。所在地を直したときは、ここから調べ直せます。</p>${btn}</div></details>`;
+  if (!R) return `<details class="sec"><summary>周辺環境の調査（地図${web ? "・ネット" : ""}）</summary><div class="body"><p class="note" style="margin:6px 0">自動作成のときに、所在地から周辺の施設・徒歩の道のり・標高、登記所備付地図で前面道路と間口、通学区域で学校区を調べ${web ? "、ネット検索で地域の特徴・開発・景観も調べ" : ""}て、物件概要とアピールポイントに入れます。所在地を直したときは、ここから調べ直せます。</p>${btn}</div></details>`;
   const rows = (R.fac || []).map(f => `<tr><th>${esc(f.cat)}</th><td>${esc(f.name)}</td><td class="n">${f.road ? `${f.road.toLocaleString("ja-JP")}m` : `直線${f.straight.toLocaleString("ja-JP")}m`}</td><td class="n">${f.road && f.road <= WALK_MAX ? roadWalk(f.road) : ""}</td></tr>`).join("");
   const link = u => (/^https:\/\//.test(u || "") ? ` <a href="${esc(u)}" target="_blank" rel="noopener">出典</a>` : "");
   const wb = R.web ? `<b>ネットで調べた情報</b>${R.web.area ? `<p>${esc(R.web.area)}</p>` : ""}${R.web.facts.length ? `<ul class="rs-web">${R.web.facts.map(f => `<li>［${esc(f.kind || "情報")}］${esc(f.text)}${link(f.src)}</li>`).join("")}</ul>` : ""}` : "";
   return `<details class="sec" ${R.errors?.length && !R.fac?.length ? "open" : ""}><summary>周辺環境の調査結果（地図${R.web ? "・ネット" : ""}）</summary><div class="body facts">
     ${R.geo ? `<p>起点：${esc(R.geo.label)}（${R.geo.precise ? "番地付近" : "丁目・字の中心付近のため距離は目安"}・${esc(R.geo.by)}）${R.elev != null ? `／標高 約${R.elev}m` : ""}</p>` : ""}
+    ${R.parcels?.fronts?.length ? `<p>前面道路・間口（登記所備付地図で計測）：${R.parcels.fronts.map(f => esc(`${frontText(f, R.osmWays)}・間口約${f.len}m`)).join("／")}／${esc(R.parcels.shape)}${R.parcels.corner ? "・" + esc(R.parcels.corner) : ""}・地図上の面積 約${Math.round(R.parcels.area)}㎡</p>` : R.roads?.roads?.length ? `<p>前面道路の手がかり（国土地理院の道路データ）：${R.roads.roads.map(r => esc(roadTextOf(r, R.osmWays))).join("／")}</p>` : ""}
+    ${R.parcels && !R.parcels.fronts?.length ? `<p class="note">登記所備付地図：${R.parcels.found?.length ? `対象の筆（${esc(R.parcels.found.join("・"))}）は見つかりましたが、道路に接する部分を判定できませんでした` : "対象の地番が見つかりませんでした（公図だけの地域か、地番が変わった可能性）"}</p>` : ""}
+    ${R.schools ? `<p>学校区（国土数値情報の通学区域 ${esc(R.schools.ver)}）：${[R.schools.elem && "小学校 " + esc(R.schools.elem.name), R.schools.junior && "中学校 " + esc(R.schools.junior.name)].filter(Boolean).join("・")}</p>` : ""}
     ${rows ? `<table><tr><th>種類</th><th>施設</th><th>距離</th><th>徒歩</th></tr>${rows}</table>` : ""}
     ${wb}
     ${R.errors?.length ? `<p class="note" style="color:var(--warn)">${R.errors.map(esc).join("<br>")}</p>` : ""}
@@ -6844,7 +7426,7 @@ async function loadSample() {
     gakku: "物件レポート「教育施設の情報」の学区の指定学校（直線距離 若狭小学校 713m・那覇中学校 453m。徒歩分数は直線距離×1.3を道路距離の目安とし80m=1分で計算）。那覇市の町字別索引（前島3丁目＝若狭小・那覇中）とも一致。" + SCHOOL_NOTE, areaKobo: "24番3 297.24㎡／24番4 182.21㎡／24番5 121.65㎡／24番7 72.65㎡／101番3 80.67㎡",
     points: "物件レポートとネット調査（出典は下）から作成"
   };
-  S.facts = structuredClone(SAMPLE_FACTS); S.internal = SAMPLE_INTERNAL; S.sources = SAMPLE_SOURCES.slice(); S.research = null;
+  S.facts = structuredClone(SAMPLE_FACTS); S.internal = SAMPLE_INTERNAL; S.sources = SAMPLE_SOURCES.slice(); S.research = null; S.loc = null; S.geoCorner = false;
   S.questions = [
     { key: "price", q: "価格は「7億7,594万円」（物件レポートの売買想定価格）で掲載しますか？", options: ["このまま掲載", "ご相談"] },
     { key: "bouka", q: "物件の位置の防火指定を確認してください（都市計画図の中心点は「指定なし」、元の資料は「防火地域」）", options: ["防火地域", "準防火地域", "指定なし"] },
@@ -6874,7 +7456,7 @@ async function loadSample() {
 }
 function resetAll(silent) {
   const keepTanto = (S.sample && myTanto()) || $("#memoTanto").value.trim(); // 見本からなら、この端末の担当者を使う
-  S.sample = false; S.d = EMPTY(); S.unc = new Set(); S.src = {}; S.notes = {}; S.questions = []; S.facts = null; S.site = null; S.sources = []; S.internal = ""; S.research = null;
+  S.sample = false; S.d = EMPTY(); S.unc = new Set(); S.src = {}; S.notes = {}; S.questions = []; S.facts = null; S.site = null; S.sources = []; S.internal = ""; S.research = null; S.loc = null; S.geoCorner = false;
   S.reg = []; S.report = null; S.maps = []; S.photos = []; S.docs = []; S.docRank = {}; S.missingBlds = []; S.order = null; S.zoneCands = [];
   for (const u of _dt.values()) if (u && u !== "…") URL.revokeObjectURL(u); _dt.clear();
   $("#memo").value = ""; $("#memoPrice").value = ""; $("#status").classList.remove("show"); $("#sampleBanner").style.display = "none";
@@ -7033,6 +7615,16 @@ $("#bins").addEventListener("click", async e => {
 });
 $("#bins").addEventListener("change", e => {
   const t = e.target;
+  if (t.dataset.phType) {
+    const p = S.photos.find(x => x.id === +t.dataset.phType), lb = t.value;
+    if (p && lb !== "物件写真") {
+      S.photos = S.photos.filter(x => x !== p);
+      const sheet = lb === "販売図面";
+      S.maps.push({ id: p.id, name: p.name, url: p.url, w: p.w, h: p.h, thumb: p.thumb, label: lb, labelSrc: "manual", auto: false, title: "", include: !sheet, incManual: false, sheet, text: "", rot: p.rot, rotSrc: p.rotSrc, rotNote: p.rotNote, aiNote: sheet ? SHEET_NOTE : `写真の欄から「${lb}」に移しました` });
+      if (sheet) ensureDocsFromMaps();
+    }
+    renderBins(); renderPages(); return;
+  }
   if (t.dataset.mapLabel) {
     const m = S.maps.find(m => m.id === +t.dataset.mapLabel);
     if (m && t.value === "物件写真") { // 写真の欄へ移す
