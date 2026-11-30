@@ -4085,7 +4085,8 @@ window.__CMAPS={"RKSJ-V":"A+BSQ29weXJpZ2h0IDE5OTAtMjAwOSBBZG9iZSBTeXN0ZW1zIEluY2
     const data = await overpass(ql);
     const out = [];
     for (const el of data.elements || []) {
-      const tags = el.tags || {}, name = tags["name:ja"] || tags.name || ""; if (!name) continue;
+      const tags = el.tags || {}, nm = tags["name:ja"] || tags.name || "", br = tags["branch:ja"] || tags.branch || "";
+      const name = br && !nm.includes(br) ? nm + br : nm; if (!name) continue; // 「マックスバリュ」＋「泊店」のように支店名を付ける
       const lat = el.lat ?? el.center?.lat, lng = el.lon ?? el.center?.lon; if (lat == null || lng == null) continue;
       const cat = catOf(tags); if (!cat) continue;
       const straight = Math.round(dist(pt, { lat, lng })); if (straight > radiusOf(cat)) continue;
