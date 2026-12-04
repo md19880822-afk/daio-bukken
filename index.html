@@ -4492,7 +4492,7 @@ window.__CMAPS={"RKSJ-V":"A+BSQ29weXJpZ2h0IDE5OTAtMjAwOSBBZG9iZSBTeXN0ZW1zIEluY2
   async function guideMap(pt, pois = [], opt = {}) {
     // 横およそ700m（郊外で近くに目印が少ないときは約1.2km）。枠が縦長・横長どちらでも切り抜けるよう正方形で作る
     const nearN = pois.filter(p => p && p.name && GM_STYLE[p.cat] && dist(pt, p) <= 330).length;
-    const span = opt.spanM || (nearN >= 4 ? 700 : 1200), z = opt.z || (span > 900 ? 17 : 18), W = opt.w || 1400, H = opt.h || 1400;
+    const span = opt.spanM || (nearN >= 4 ? 700 : 1200), z = opt.z || 18, W = opt.w || 1400, H = opt.h || 1400; // 詳しい縮尺（ズーム18）の地図を縮めて使うと、すっきり見やすい
     const mpp = 156543.03392 * Math.cos(pt.lat * Math.PI / 180) / 2 ** z, s = W / (span / mpp);
     const [fx, fy] = tileXY(pt, z), x0 = fx * 256 - W / s / 2, y0 = fy * 256 - H / s / 2, x1 = x0 + W / s, y1 = y0 + H / s;
     const cv = document.createElement("canvas"); cv.width = W; cv.height = H; const g = cv.getContext("2d");
